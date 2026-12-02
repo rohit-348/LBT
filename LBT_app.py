@@ -1,5 +1,5 @@
 """
-PlantWatch + Cryo LBT Benchmarking Studio (Unified Platform with Root-Cause Diagnostics)
+PlantWatch + Cryo LBT Benchmarking Studio (Unified Platform with Root-Cause Diagnostics & Summary)
 Built by Rohit Tiwaskar
 
 Install:  python -m pip install "streamlit>=1.40" plotly pandas numpy matplotlib openpyxl
@@ -314,6 +314,15 @@ def rgba(hex_color: str, a: float) -> str:
     return f"rgba({r},{g},{b},{a})"
 
 
+def safe_display_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Prevents PyArrow mixed-type serialization errors when displaying tables with 'BENCHMARK NOT FOUND'."""
+    out = df.copy()
+    for col in out.columns:
+        if out[col].dtype == "object":
+            out[col] = out[col].apply(lambda x: "" if pd.isna(x) else str(x))
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # Inferred / Calculated Column Engine (Arithmetic & Formula Operations)
 # --------------------------------------------------------------------------- #
@@ -395,14 +404,13 @@ def apply_inferred_column(
 def render_inferred_column_builder(df: pd.DataFrame, state_key: str, key_prefix: str) -> pd.DataFrame:
     numeric_candidates = []
     for c in df.columns:
-        if c in ("Timestamp", "Timestamp_Actual", "Timestamp_benchmark", "Benchmark_Remark"):
+        if c in ("Timestamp", "Timestamp_Actual", "Timestamp_benchmark", "Benchmark_Remark", "Blocking_Match_Tags"):
             continue
         s = pd.to_numeric(df[c], errors="coerce")
         if s.notna().sum() >= 1:
             numeric_candidates.append(c)
 
     if not numeric_candidates:
-        st.info("No numeric columns available for arithmetic calculations.")
         return df
 
     with st.expander("🧮 Add Inferred / Calculated Column (Sum, Difference, Ratio, Formula)", expanded=False):
@@ -488,7 +496,7 @@ def render_inferred_column_builder(df: pd.DataFrame, state_key: str, key_prefix:
 
 
 # --------------------------------------------------------------------------- #
-# CORE LBT PROCESSING FUNCTIONS + ROOT-CAUSE DIAGNOSTICS
+# CORE LBT PROCESSING FUNCTIONS + ROOT-CAUSE DIAGNOSTICS & SUMMARY
 # --------------------------------------------------------------------------- #
 def load_sheets(uploaded_file, sheet_t, sheet_c, sheet_l):
     T = pd.read_excel(uploaded_file, sheet_name=sheet_t)
@@ -586,13 +594,12 @@ def add_feed_stability(df, feed_col, min_val, max_val):
 
 
 def _apply_tag_filter(df_cand: pd.DataFrame, row_t: pd.Series, col: str, min_tol: float, max_tol: float, decimal_dict: dict) -> pd.DataFrame:
-    """Applies a single tag tolerance window filter onto candidate clean rows."""
     if col not in row_t.index or col not in df_cand.columns or col == "Timestamp":
         return df_cand
     val_t = row_t[col]
     if pd.isnull(val_t) or pd.isnull(min_tol) or pd.isnull(max_tol):
         return df_cand
-    col_series = df_cand[col]
+    col_series = pd.to_numeric(df_cand[col], errors="coerce")
     if col in decimal_dict:
         dec = int(decimal_dict[col])
         val_t = round(float(val_t), dec)
@@ -608,17 +615,16 @@ def diagnose_no_match(
     L: pd.DataFrame,
     max_iterations: int,
     decimal_dict: dict,
-) -> str:
+) -> tuple[str, list[str], str]:
     """
-    Determines the exact match tag(s) responsible for failing to find a benchmark
-    using the widest configured tolerance window (max_iterations):
-      1. Checks if scoped_C is empty (date-scope / stability bottleneck).
-      2. Tests each match tag individually (0 matches alone -> direct blocker).
-      3. Runs leave-one-out combinations (removing tag X unlocks matches -> interaction blocker).
-      4. Falls back to sequential step-by-step elimination order to pinpoint where rows drop to 0.
+    Returns (detailed_remark, list_of_blocking_tags, failure_category).
     """
     if scoped_C.empty:
-        return "No stable clean data in selected date scope"
+        return (
+            "No stable clean data in selected date scope",
+            ["[Date Scope / Feed Stability Filter]"],
+            "No Baseline Data in Date Scope",
+        )
 
     widest_tol = L[pd.to_numeric(L["Iteration No"], errors="coerce") == max_iterations]
     valid_rules = []
@@ -640,27 +646,38 @@ def diagnose_no_match(
         valid_rules.append((str(col).strip(), float(min_tol), float(max_tol)))
 
     if not valid_rules:
-        return "All match tags null/missing in test row"
+        return (
+            "All match tags null/missing in test row",
+            ["[Null Input Tags]"],
+            "Null/Missing Test Input",
+        )
 
-    # Step 1: Individual tag check (tags that have 0 matches even by themselves)
+    # 1. Individual tag check (tags that have 0 matches even on their own)
     solo_blockers = []
+    solo_tag_names = []
     for col, min_tol, max_tol in valid_rules:
         sub = _apply_tag_filter(scoped_C, row_t, col, min_tol, max_tol, decimal_dict)
         if sub.empty:
-            val_t = row_t[col]
+            val_t = float(row_t[col])
             if col in decimal_dict:
-                val_t = round(float(val_t), int(decimal_dict[col]))
+                val_t = round(val_t, int(decimal_dict[col]))
             c_min = pd.to_numeric(scoped_C[col], errors="coerce").min()
             c_max = pd.to_numeric(scoped_C[col], errors="coerce").max()
+            solo_tag_names.append(col)
             solo_blockers.append(
                 f"{col} (Actual={val_t}, Window=[{round(val_t - min_tol, 3)}..{round(val_t + max_tol, 3)}], CleanRange=[{round(c_min, 3)}..{round(c_max, 3)}])"
             )
 
     if solo_blockers:
-        return "Blocked by: " + " | ".join(solo_blockers)
+        return (
+            "Blocked by: " + " | ".join(solo_blockers),
+            solo_tag_names,
+            "Solo Tag Out-of-Range (0 matches alone)",
+        )
 
-    # Step 2: Leave-one-out sequence check (which single tag, when skipped, unlocks a match?)
+    # 2. Leave-one-out combination check (which single tag, when skipped, unlocks a match?)
     unlocking_tags = []
+    unlocking_tag_names = []
     for idx_skip, (skip_col, _, _) in enumerate(valid_rules):
         sub = scoped_C
         for idx_other, (col, min_tol, max_tol) in enumerate(valid_rules):
@@ -670,22 +687,35 @@ def diagnose_no_match(
             if sub.empty:
                 break
         if not sub.empty:
+            unlocking_tag_names.append(skip_col)
             unlocking_tags.append(f"{skip_col} ({len(sub)} matches if excluded)")
 
     if unlocking_tags:
-        return "Blocked by combination with: " + " | ".join(unlocking_tags)
+        return (
+            "Blocked by combination with: " + " | ".join(unlocking_tags),
+            unlocking_tag_names,
+            "Combination Bottleneck (Matches if excluded)",
+        )
 
-    # Step 3: Multi-tag conflict — report exact sequential step where candidate rows reach 0
+    # 3. Sequential cumulative filtering order (exact tag where candidate rows drop to 0)
     sub = scoped_C
     passed_so_far = []
     for col, min_tol, max_tol in valid_rules:
         sub = _apply_tag_filter(sub, row_t, col, min_tol, max_tol, decimal_dict)
         if sub.empty:
             prior = ", ".join(passed_so_far) if passed_so_far else "initial pool"
-            return f"Multi-tag conflict at: {col} (0 rows left after {prior})"
+            return (
+                f"Multi-tag conflict at: {col} (0 rows left after {prior})",
+                [col],
+                "Multi-Tag Sequence Conflict",
+            )
         passed_so_far.append(f"{col}({len(sub)})")
 
-    return "No matching combination across all tags"
+    return (
+        "No matching combination across all tags",
+        ["[Multi-Tag Conflict]"],
+        "Multi-Tag Conflict",
+    )
 
 
 def build_result(row_t, matched_row, T, C, L, match_tags, decimal_dict, iteration_used):
@@ -701,6 +731,8 @@ def build_result(row_t, matched_row, T, C, L, match_tags, decimal_dict, iteratio
         result[f"{col}_benchmark"] = val_benchmark
 
     result["Benchmark_Remark"] = f"Matched (Iteration {iteration_used})"
+    result["_blocking_tags_list"] = []
+    result["_failure_category"] = "Matched"
 
     for col in C.columns:
         if col not in T.columns:
@@ -741,7 +773,7 @@ def build_result(row_t, matched_row, T, C, L, match_tags, decimal_dict, iteratio
     return result
 
 
-def build_no_match_result(row_t, T, C, match_tags, decimal_dict, remark_text):
+def build_no_match_result(row_t, T, C, match_tags, decimal_dict, remark_text, blocking_tags, failure_category):
     result = {}
     for col in T.columns:
         val_actual = row_t[col]
@@ -752,6 +784,8 @@ def build_no_match_result(row_t, T, C, match_tags, decimal_dict, remark_text):
         result[f"{col}_benchmark"] = "BENCHMARK NOT FOUND"
 
     result["Benchmark_Remark"] = remark_text
+    result["_blocking_tags_list"] = blocking_tags
+    result["_failure_category"] = failure_category
 
     for col in C.columns:
         if col not in T.columns:
@@ -812,7 +846,7 @@ def match_records(T, C, L, max_benchmarks, decimal_dict, date_scope):
                 if col in decimal_dict:
                     decimals = int(decimal_dict[col])
                     val_t = round(val_t, decimals)
-                    filtered_C[col] = filtered_C[col].round(decimals)
+                    filtered_C[col] = pd.to_numeric(filtered_C[col], errors="coerce").round(decimals)
                 filtered_C = filtered_C[
                     (filtered_C[col] >= val_t - min_tol) & (filtered_C[col] <= val_t + max_tol)
                 ]
@@ -823,8 +857,12 @@ def match_records(T, C, L, max_benchmarks, decimal_dict, date_scope):
                 break
 
         if not match_found:
-            remark = diagnose_no_match(row_t, scoped_C, T, C, L, max_iterations, decimal_dict)
-            results.append(build_no_match_result(row_t, T, C, match_tags, decimal_dict, remark))
+            remark, blocking_tags, fail_cat = diagnose_no_match(
+                row_t, scoped_C, T, C, L, max_iterations, decimal_dict
+            )
+            results.append(
+                build_no_match_result(row_t, T, C, match_tags, decimal_dict, remark, blocking_tags, fail_cat)
+            )
 
     return results
 
@@ -841,16 +879,21 @@ def filter_optimal_rows(df, L):
         st.warning(f"⚠️ Performance column '{perf_col}' not found - skipping optimal filtering.")
         return df
 
-    df[perf_col] = pd.to_numeric(df[perf_col], errors="coerce")
-    matched_df = df.dropna(subset=[perf_col])
-    unmatched_df = df[df[perf_col].isna()]
+    perf_numeric = pd.to_numeric(df[perf_col], errors="coerce")
+    matched_mask = perf_numeric.notna()
+    matched_df = df[matched_mask].copy()
+    unmatched_df = df[~matched_mask].copy()
 
-    if direction == "minimize":
-        optimal_df = matched_df.loc[matched_df.groupby("Timestamp_Actual")[perf_col].idxmin()]
-    elif direction == "maximize":
-        optimal_df = matched_df.loc[matched_df.groupby("Timestamp_Actual")[perf_col].idxmax()]
+    if not matched_df.empty:
+        matched_df["_perf_num"] = perf_numeric[matched_mask]
+        if direction == "minimize":
+            optimal_df = matched_df.loc[matched_df.groupby("Timestamp_Actual")["_perf_num"].idxmin()].drop(columns=["_perf_num"])
+        elif direction == "maximize":
+            optimal_df = matched_df.loc[matched_df.groupby("Timestamp_Actual")["_perf_num"].idxmax()].drop(columns=["_perf_num"])
+        else:
+            raise ValueError(f"Unknown direction '{direction}' in performance config.")
     else:
-        raise ValueError(f"Unknown direction '{direction}' in performance config.")
+        optimal_df = matched_df
 
     unmatched_latest = unmatched_df.sort_values("Timestamp_Actual").drop_duplicates(
         subset=["Timestamp_Actual"], keep="last"
@@ -862,15 +905,64 @@ def filter_optimal_rows(df, L):
     ).sort_values("Timestamp_Actual").reset_index(drop=True)
 
 
+def build_failure_summary_df(final_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Aggregates unmatched timestamps by the exact Match Tag(s) that caused BENCHMARK NOT FOUND.
+    """
+    if "iteration_matched" not in final_df.columns:
+        return pd.DataFrame()
+
+    unmatched = final_df[final_df["iteration_matched"] == "BENCHMARK NOT FOUND"].copy()
+    total_unmatched = len(unmatched)
+    if total_unmatched == 0:
+        return pd.DataFrame()
+
+    tag_records: dict[str, dict] = {}
+    for _, row in unmatched.iterrows():
+        b_tags = row.get("_blocking_tags_list", [])
+        f_cat = row.get("_failure_category", "Unknown")
+        ts_val = row.get("Timestamp_Actual", "")
+        if not isinstance(b_tags, list) or not b_tags:
+            b_tags = ["[Unspecified]"]
+        for tag in b_tags:
+            if tag not in tag_records:
+                tag_records[tag] = {
+                    "Blocking Match Tag": tag,
+                    "Unmatched Timestamps Count": 0,
+                    "Share of Unmatched (%)": 0.0,
+                    "Primary Failure Cause": f_cat,
+                    "Sample Unmatched Timestamps": [],
+                }
+            tag_records[tag]["Unmatched Timestamps Count"] += 1
+            if len(tag_records[tag]["Sample Unmatched Timestamps"]) < 5:
+                tag_records[tag]["Sample Unmatched Timestamps"].append(str(ts_val))
+
+    rows = []
+    for tag, info in tag_records.items():
+        cnt = info["Unmatched Timestamps Count"]
+        rows.append({
+            "Blocking Match Tag": tag,
+            "Unmatched Timestamps Count": cnt,
+            "% of Unmatched Timestamps": round((cnt / total_unmatched) * 100.0, 1),
+            "Primary Failure Cause": info["Primary Failure Cause"],
+            "Sample Unmatched Timestamps (up to 5)": ", ".join(info["Sample Unmatched Timestamps"]),
+        })
+
+    summary_df = pd.DataFrame(rows).sort_values(
+        by="Unmatched Timestamps Count", ascending=False
+    ).reset_index(drop=True)
+    return summary_df
+
+
 def process_results(results, T, C, L):
     df = pd.DataFrame(results)
     df.dropna(axis=1, how="all", inplace=True)
     df = df.loc[:, ~df.columns.str.contains("^Unnamed")]
 
+    # Cast Timestamp_benchmark to object before filling with string to avoid pandas 2.x LossySetitemError
     for col in [c for c in df.columns if c.endswith("Timestamp_benchmark")]:
-        df[col] = df[col].fillna("BENCHMARK NOT FOUND")
+        df[col] = df[col].astype("object").fillna("BENCHMARK NOT FOUND")
 
-    # Place Timestamp_Actual, Timestamp_benchmark, and Benchmark_Remark right at the front
     lead_cols = []
     if "Timestamp_Actual" in df.columns:
         lead_cols.append("Timestamp_Actual")
@@ -904,8 +996,11 @@ def process_results(results, T, C, L):
     return filter_optimal_rows(df, L)
 
 
-def generate_plot_and_excel_bytes(df, used_L_df, plot_sheet_name="LinePlot"):
-    plot_df = df.copy()
+def generate_plot_and_excel_bytes(df, used_L_df, failure_summary_df=None, plot_sheet_name="LinePlot"):
+    # Strip internal helper list columns before writing to Excel
+    export_df = df.drop(columns=[c for c in ["_blocking_tags_list", "_failure_category"] if c in df.columns]).copy()
+
+    plot_df = export_df.copy()
     plot_df["Timestamp_Actual"] = pd.to_datetime(plot_df["Timestamp_Actual"], errors="coerce")
     iter_cols = [col for col in plot_df.columns if col.startswith("matched_iteration_")]
 
@@ -940,7 +1035,9 @@ def generate_plot_and_excel_bytes(df, used_L_df, plot_sheet_name="LinePlot"):
     excel_buf = io.BytesIO()
     with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:
         used_L_df.to_excel(writer, index=False, sheet_name="lbt_input")
-        df.to_excel(writer, index=False, sheet_name="Results")
+        export_df.to_excel(writer, index=False, sheet_name="Results")
+        if failure_summary_df is not None and not failure_summary_df.empty:
+            failure_summary_df.to_excel(writer, index=False, sheet_name="Failure_Summary")
 
     if plot_buf is not None:
         excel_buf.seek(0)
@@ -1075,7 +1172,7 @@ def prepare_trends_df(raw: pd.DataFrame, ts_col: str, fill_mode: str) -> pd.Data
     ts = parse_ts(raw[ts_col])
     nums = {}
     for c in raw.columns:
-        if c in (ts_col, "Benchmark_Remark"):
+        if c in (ts_col, "Benchmark_Remark", "_blocking_tags_list", "_failure_category"):
             continue
         col = raw[c]
         if pd.api.types.is_datetime64_any_dtype(col) or pd.api.types.is_bool_dtype(col):
@@ -1918,11 +2015,13 @@ def render_lbt_workspace() -> None:
                         # 2. Match, Diagnose Unmatched Rows, & Optimize
                         results = match_records(T, C, L_active, int(max_benchmarks), decimal_dict, date_scope)
                         final_df = process_results(results, T, C, L_active)
+                        failure_summary_df = build_failure_summary_df(final_df)
 
                         # 3. Generate Plot & Output Excel
-                        excel_bytes, fig = generate_plot_and_excel_bytes(final_df, L_active)
+                        excel_bytes, fig = generate_plot_and_excel_bytes(final_df, L_active, failure_summary_df)
 
                         st.session_state["final_df"] = final_df
+                        st.session_state["failure_summary_df"] = failure_summary_df
                         st.session_state["used_L_df"] = L_active
                         st.session_state["excel_bytes"] = excel_bytes
                         st.session_state["fig"] = fig
@@ -1936,32 +2035,44 @@ def render_lbt_workspace() -> None:
                         st.success(f"✅ Benchmarking analysis completed using scope: {date_scope}")
 
                     except Exception as e:
-                        st.error(f"❌ Error during execution: {e}")
+                        st.exception(e)
 
-    if "final_df" in st.session_state:
+    # Step 3: Results Dashboard
+    if "final_df" in st.session_state and st.session_state["final_df"] is not None:
         st.divider()
-        st.subheader("📊 Step 3: Benchmarking Results, Root-Cause Remarks & Interactive Trending")
+        st.subheader("📊 Step 3: Benchmarking Results, Match-Tag Failure Summary & Interactive Trending")
 
         final_df = render_inferred_column_builder(
             st.session_state["final_df"],
             state_key="final_df",
             key_prefix="lbt_res",
         )
+        failure_summary_df = build_failure_summary_df(final_df)
+        st.session_state["failure_summary_df"] = failure_summary_df
 
-        excel_bytes, _ = generate_plot_and_excel_bytes(final_df, st.session_state["used_L_df"])
+        excel_bytes, _ = generate_plot_and_excel_bytes(final_df, st.session_state["used_L_df"], failure_summary_df)
         st.session_state["excel_bytes"] = excel_bytes
 
         metrics = st.session_state["metrics"]
-        m1, m2, m3, m4 = st.columns(4)
+        unmatched_count = metrics["test_rows"] - metrics["matched_rows"]
+        m1, m2, m3, m4, m5 = st.columns(5)
         m1.metric("Test Records Evaluated", metrics["test_rows"])
         m2.metric("Benchmarks Found", metrics["matched_rows"])
-        m3.metric("Stable Baseline Rows", f"{metrics['stable_rows']} / {metrics['total_clean']}")
+        m3.metric("Benchmark Not Found", unmatched_count)
+        m4.metric("Stable Baseline Rows", f"{metrics['stable_rows']} / {metrics['total_clean']}")
         match_rate = round((metrics["matched_rows"] / metrics["test_rows"]) * 100, 1) if metrics["test_rows"] > 0 else 0
-        m4.metric("Match Success Rate", f"{match_rate}%")
+        m5.metric("Match Success Rate", f"{match_rate}%")
+
+        # Root-Cause Match Tag Summary Card (Always visible right below KPI metrics)
+        if not failure_summary_df.empty:
+            with st.container(border=True):
+                st.markdown(f"#### 🚨 Match-Tag Root-Cause Summary ({unmatched_count} Unmatched Timestamps)")
+                st.caption("Shows which Match Tag caused `BENCHMARK NOT FOUND` and across how many timestamps it occurred:")
+                st.dataframe(safe_display_df(failure_summary_df), use_container_width=True, hide_index=True)
 
         dl_col, pw_jump_col = st.columns([3.2, 1.3], vertical_alignment="center")
         dl_col.download_button(
-            label="⬇️ Download Output Excel Report (.xlsx — lbt_input | Results + Remarks | LinePlot)",
+            label="⬇️ Download Output Excel Report (.xlsx — lbt_input | Results | Failure_Summary | LinePlot)",
             data=st.session_state["excel_bytes"],
             file_name="Cryo_LBT_Result.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1969,37 +2080,45 @@ def render_lbt_workspace() -> None:
             **BTN_KW,
         )
         if pw_jump_col.button("📈 Open in Full PlantWatch", **BTN_KW):
-            st.session_state["pw_linked_df"] = final_df.copy()
+            st.session_state["pw_linked_df"] = final_df.drop(
+                columns=[c for c in ["_blocking_tags_list", "_failure_category"] if c in final_df.columns]
+            ).copy()
             st.session_state["pw_linked_src"] = "LBT Results (with Remarks & Inferred Columns)"
             st.session_state["active_workspace"] = "📈 PlantWatch Trend Explorer"
             st.session_state.pop("pw_selected_tags", None)
             st.rerun()
 
+        # Prepare clean table for display (hide internal list columns)
+        display_df = final_df.drop(columns=[c for c in ["_blocking_tags_list", "_failure_category"] if c in final_df.columns])
+
         tab_table, tab_unmatched, tab_trend, tab_plot, tab_cfg = st.tabs([
             "📋 Optimal Benchmark Table (Results)",
-            "🔍 Unmatched Timestamps & Root-Cause Diagnostics",
+            f"🔍 Unmatched Timestamps ({unmatched_count})",
             "📈 PlantWatch Trend Explorer (Interactive)",
             "📉 Match Tag Iterations Plot (LinePlot)",
             "⚙️ Applied Config Snapshot (lbt_input)",
         ])
 
         with tab_table:
-            st.dataframe(final_df, use_container_width=True, height=450)
+            st.dataframe(safe_display_df(display_df), use_container_width=True, height=460)
 
         with tab_unmatched:
-            if "iteration_matched" in final_df.columns:
-                unmatched_only = final_df[final_df["iteration_matched"] == "BENCHMARK NOT FOUND"]
+            if "iteration_matched" in display_df.columns:
+                unmatched_only = display_df[display_df["iteration_matched"] == "BENCHMARK NOT FOUND"]
                 if unmatched_only.empty:
                     st.success("🎉 100% of test timestamps matched a valid benchmark!")
                 else:
-                    st.warning(f"⚠️ **{len(unmatched_only)}** timestamp(s) did not find a benchmark. Inspect the **`Benchmark_Remark`** column below to see which match tag blocked each row:")
-                    st.dataframe(unmatched_only, use_container_width=True, height=420)
+                    if not failure_summary_df.empty:
+                        st.markdown("**1. Breakdown by Blocking Match Tag**")
+                        st.dataframe(safe_display_df(failure_summary_df), use_container_width=True, hide_index=True)
+                    st.markdown(f"**2. Unmatched Timestamp Details ({len(unmatched_only)} rows — see `Benchmark_Remark`)**")
+                    st.dataframe(safe_display_df(unmatched_only), use_container_width=True, height=400)
             else:
                 st.info("Run benchmarking analysis to inspect unmatched timestamps.")
 
         with tab_trend:
-            ts_col = "Timestamp_Actual" if "Timestamp_Actual" in final_df.columns else detect_ts(final_df)
-            trend_df = prepare_trends_df(final_df, ts_col, FILL_MODES[2])
+            ts_col = "Timestamp_Actual" if "Timestamp_Actual" in display_df.columns else detect_ts(display_df)
+            trend_df = prepare_trends_df(display_df, ts_col, FILL_MODES[2])
             if trend_df.empty or len(trend_df) < 2:
                 st.info("At least 2 timestamp rows with numeric values are required to render interactive trends.")
             else:
@@ -2044,13 +2163,13 @@ def render_lbt_workspace() -> None:
                     )
 
         with tab_plot:
-            if st.session_state["fig"] is not None:
+            if st.session_state.get("fig") is not None:
                 st.pyplot(st.session_state["fig"])
             else:
                 st.info("No iteration columns found to generate the line plot.")
 
         with tab_cfg:
-            st.dataframe(st.session_state["used_L_df"], use_container_width=True)
+            st.dataframe(safe_display_df(st.session_state["used_L_df"]), use_container_width=True)
 
 
 # --------------------------------------------------------------------------- #
