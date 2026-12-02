@@ -1,9 +1,9 @@
 """
-PlantWatch + Cryo LBT Benchmarking Studio (Unified Platform)
+PlantWatch + Cryo LBT Benchmarking Studio (Unified Platform with Root-Cause Diagnostics)
 Built by Rohit Tiwaskar
 
 Install:  python -m pip install "streamlit>=1.40" plotly pandas numpy matplotlib openpyxl
-Run:      python -m streamlit run app.py
+Run:      python -m streamlit run LBT_app.py
 """
 from __future__ import annotations
 
@@ -153,7 +153,6 @@ div[data-testid="stMultiSelect"] div[data-baseweb="select"] > div:focus-within {
   border-color: #5367FF !important;
   box-shadow: 0 0 0 2px rgba(83, 103, 255, 0.12) !important;
 }
-/* Clean search box behavior for PlantWatch search bar */
 .pw-clean-search div[data-testid="stMultiSelect"] span[data-baseweb="tag"],
 .pw-clean-search div[data-testid="stMultiSelect"] [aria-label="Clear all"] {
   display: none !important;
@@ -235,7 +234,7 @@ PERSISTENT_SEARCH_JS = """
   function setNativeValue(el, value) {
     const valueSetter = Object.getOwnPropertyDescriptor(el, 'value')?.set;
     const prototype = Object.getPrototypeOf(el);
-    const prototypeValueSetter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set;
+    const prototypeValueSetter = Object.getPrototypeOf(prototype)?.value?.set || Object.getOwnPropertyDescriptor(prototype, 'value')?.set;
     if (prototypeValueSetter && valueSetter !== prototypeValueSetter) {
       prototypeValueSetter.call(el, value);
     } else if (valueSetter) {
@@ -330,10 +329,6 @@ def apply_inferred_column(
     formula_str: str = "",
     decimals: int = 4,
 ) -> tuple[pd.DataFrame, str | None]:
-    """
-    Adds a calculated/inferred column to `df` using either quick arithmetic (A op B)
-    or a custom pandas/numpy expression. Returns (updated_df, error_message_or_None).
-    """
     name = new_col_name.strip()
     if not name:
         return df, "Please enter a name for the new inferred column."
@@ -372,14 +367,12 @@ def apply_inferred_column(
             out[name] = res.round(int(decimals))
             return out, None
 
-        else:  # Custom Formula Expression
+        else:
             expr = formula_str.strip()
             if not expr:
                 return df, "Please enter a formula expression."
 
-            # Build safe evaluation namespace with numeric Series for every column
             env: dict[str, object] = {"np": np, "abs": np.abs, "sqrt": np.sqrt, "log": np.log, "exp": np.exp}
-            # Replace column names safely by longest-first matching into temporary tokens
             sorted_cols = sorted(out.columns, key=len, reverse=True)
             tokenized_expr = expr
             for idx, c in enumerate(sorted_cols):
@@ -400,10 +393,9 @@ def apply_inferred_column(
 
 
 def render_inferred_column_builder(df: pd.DataFrame, state_key: str, key_prefix: str) -> pd.DataFrame:
-    """Renders a compact UI panel to add inferred columns live to any DataFrame in session_state."""
     numeric_candidates = []
     for c in df.columns:
-        if c == "Timestamp" or c == "Timestamp_Actual" or c == "Timestamp_benchmark":
+        if c in ("Timestamp", "Timestamp_Actual", "Timestamp_benchmark", "Benchmark_Remark"):
             continue
         s = pd.to_numeric(df[c], errors="coerce")
         if s.notna().sum() >= 1:
@@ -471,7 +463,7 @@ def render_inferred_column_builder(df: pd.DataFrame, state_key: str, key_prefix:
             )
             col_a, op, use_const, col_b, const_val = None, None, False, None, 0.0
 
-        add_c1, add_c2 = st.columns([1.4, 3.0], vertical_alignment="center")
+        add_c1, _ = st.columns([1.4, 3.0], vertical_alignment="center")
         if add_c1.button("➕ Add Column to Sheet", key=f"{key_prefix}_add_btn", type="primary", **BTN_KW):
             updated_df, err = apply_inferred_column(
                 df=df,
@@ -492,16 +484,11 @@ def render_inferred_column_builder(df: pd.DataFrame, state_key: str, key_prefix:
                 st.success(f"✅ Added column **{new_col_name.strip()}**!")
                 st.rerun()
 
-        inferred_list = st.session_state.get(f"{key_prefix}_inferred_cols", [])
-        if new_col_name.strip() in st.session_state[state_key].columns and new_col_name.strip() not in inferred_list:
-            inferred_list.append(new_col_name.strip())
-            st.session_state[f"{key_prefix}_inferred_cols"] = inferred_list
-
     return st.session_state[state_key]
 
 
 # --------------------------------------------------------------------------- #
-# CORE LBT PROCESSING FUNCTIONS
+# CORE LBT PROCESSING FUNCTIONS + ROOT-CAUSE DIAGNOSTICS
 # --------------------------------------------------------------------------- #
 def load_sheets(uploaded_file, sheet_t, sheet_c, sheet_l):
     T = pd.read_excel(uploaded_file, sheet_name=sheet_t)
@@ -514,7 +501,6 @@ def load_sheets(uploaded_file, sheet_t, sheet_c, sheet_l):
 
 
 def parse_lbt_to_state(L_df, available_tags):
-    """Converts the raw lbt_input DataFrame into clean, structured UI state."""
     tags = [str(t).strip() for t in L_df["Match_tags"].dropna().unique().tolist()]
     if not tags and available_tags:
         tags = [available_tags[0]]
@@ -565,7 +551,6 @@ def parse_lbt_to_state(L_df, available_tags):
 
 
 def build_lbt_df_from_state(cfg):
-    """Reconstructs a clean lbt_input DataFrame from the structured UI state."""
     rows = []
     sorted_iters = sorted(cfg["iterations"].keys())
     for it in sorted_iters:
@@ -600,7 +585,110 @@ def add_feed_stability(df, feed_col, min_val, max_val):
     return df
 
 
-def build_result(row_t, matched_row, T, C, L, match_tags, decimal_dict):
+def _apply_tag_filter(df_cand: pd.DataFrame, row_t: pd.Series, col: str, min_tol: float, max_tol: float, decimal_dict: dict) -> pd.DataFrame:
+    """Applies a single tag tolerance window filter onto candidate clean rows."""
+    if col not in row_t.index or col not in df_cand.columns or col == "Timestamp":
+        return df_cand
+    val_t = row_t[col]
+    if pd.isnull(val_t) or pd.isnull(min_tol) or pd.isnull(max_tol):
+        return df_cand
+    col_series = df_cand[col]
+    if col in decimal_dict:
+        dec = int(decimal_dict[col])
+        val_t = round(float(val_t), dec)
+        col_series = col_series.round(dec)
+    return df_cand[(col_series >= val_t - min_tol) & (col_series <= val_t + max_tol)]
+
+
+def diagnose_no_match(
+    row_t: pd.Series,
+    scoped_C: pd.DataFrame,
+    T: pd.DataFrame,
+    C: pd.DataFrame,
+    L: pd.DataFrame,
+    max_iterations: int,
+    decimal_dict: dict,
+) -> str:
+    """
+    Determines the exact match tag(s) responsible for failing to find a benchmark
+    using the widest configured tolerance window (max_iterations):
+      1. Checks if scoped_C is empty (date-scope / stability bottleneck).
+      2. Tests each match tag individually (0 matches alone -> direct blocker).
+      3. Runs leave-one-out combinations (removing tag X unlocks matches -> interaction blocker).
+      4. Falls back to sequential step-by-step elimination order to pinpoint where rows drop to 0.
+    """
+    if scoped_C.empty:
+        return "No stable clean data in selected date scope"
+
+    widest_tol = L[pd.to_numeric(L["Iteration No"], errors="coerce") == max_iterations]
+    valid_rules = []
+    for _, tol_row in widest_tol.iterrows():
+        col = tol_row["Match_tags"]
+        min_tol = tol_row["Tolerance_minimum"]
+        max_tol = tol_row["Tolerance_maximum"]
+        if (
+            pd.isnull(col)
+            or col not in T.columns
+            or col not in C.columns
+            or col == "Timestamp"
+            or pd.isnull(min_tol)
+            or pd.isnull(max_tol)
+        ):
+            continue
+        if pd.isnull(row_t.get(col, np.nan)):
+            continue
+        valid_rules.append((str(col).strip(), float(min_tol), float(max_tol)))
+
+    if not valid_rules:
+        return "All match tags null/missing in test row"
+
+    # Step 1: Individual tag check (tags that have 0 matches even by themselves)
+    solo_blockers = []
+    for col, min_tol, max_tol in valid_rules:
+        sub = _apply_tag_filter(scoped_C, row_t, col, min_tol, max_tol, decimal_dict)
+        if sub.empty:
+            val_t = row_t[col]
+            if col in decimal_dict:
+                val_t = round(float(val_t), int(decimal_dict[col]))
+            c_min = pd.to_numeric(scoped_C[col], errors="coerce").min()
+            c_max = pd.to_numeric(scoped_C[col], errors="coerce").max()
+            solo_blockers.append(
+                f"{col} (Actual={val_t}, Window=[{round(val_t - min_tol, 3)}..{round(val_t + max_tol, 3)}], CleanRange=[{round(c_min, 3)}..{round(c_max, 3)}])"
+            )
+
+    if solo_blockers:
+        return "Blocked by: " + " | ".join(solo_blockers)
+
+    # Step 2: Leave-one-out sequence check (which single tag, when skipped, unlocks a match?)
+    unlocking_tags = []
+    for idx_skip, (skip_col, _, _) in enumerate(valid_rules):
+        sub = scoped_C
+        for idx_other, (col, min_tol, max_tol) in enumerate(valid_rules):
+            if idx_other == idx_skip:
+                continue
+            sub = _apply_tag_filter(sub, row_t, col, min_tol, max_tol, decimal_dict)
+            if sub.empty:
+                break
+        if not sub.empty:
+            unlocking_tags.append(f"{skip_col} ({len(sub)} matches if excluded)")
+
+    if unlocking_tags:
+        return "Blocked by combination with: " + " | ".join(unlocking_tags)
+
+    # Step 3: Multi-tag conflict — report exact sequential step where candidate rows reach 0
+    sub = scoped_C
+    passed_so_far = []
+    for col, min_tol, max_tol in valid_rules:
+        sub = _apply_tag_filter(sub, row_t, col, min_tol, max_tol, decimal_dict)
+        if sub.empty:
+            prior = ", ".join(passed_so_far) if passed_so_far else "initial pool"
+            return f"Multi-tag conflict at: {col} (0 rows left after {prior})"
+        passed_so_far.append(f"{col}({len(sub)})")
+
+    return "No matching combination across all tags"
+
+
+def build_result(row_t, matched_row, T, C, L, match_tags, decimal_dict, iteration_used):
     result = {}
     for col in T.columns:
         val_actual = row_t[col]
@@ -611,6 +699,8 @@ def build_result(row_t, matched_row, T, C, L, match_tags, decimal_dict):
             val_benchmark = round(val_benchmark, decimals) if pd.notnull(val_benchmark) else val_benchmark
         result[f"{col}_Actual"] = val_actual
         result[f"{col}_benchmark"] = val_benchmark
+
+    result["Benchmark_Remark"] = f"Matched (Iteration {iteration_used})"
 
     for col in C.columns:
         if col not in T.columns:
@@ -651,7 +741,7 @@ def build_result(row_t, matched_row, T, C, L, match_tags, decimal_dict):
     return result
 
 
-def build_no_match_result(row_t, T, C, match_tags, decimal_dict):
+def build_no_match_result(row_t, T, C, match_tags, decimal_dict, remark_text):
     result = {}
     for col in T.columns:
         val_actual = row_t[col]
@@ -660,6 +750,8 @@ def build_no_match_result(row_t, T, C, match_tags, decimal_dict):
             val_actual = round(val_actual, decimals) if pd.notnull(val_actual) else val_actual
         result[f"{col}_Actual"] = val_actual
         result[f"{col}_benchmark"] = "BENCHMARK NOT FOUND"
+
+    result["Benchmark_Remark"] = remark_text
 
     for col in C.columns:
         if col not in T.columns:
@@ -727,10 +819,13 @@ def match_records(T, C, L, max_benchmarks, decimal_dict, date_scope):
             if not filtered_C.empty:
                 match_found = True
                 for _, matched_row in filtered_C.head(max_benchmarks).iterrows():
-                    results.append(build_result(row_t, matched_row, T, C, L, match_tags, decimal_dict))
+                    results.append(build_result(row_t, matched_row, T, C, L, match_tags, decimal_dict, iteration))
                 break
+
         if not match_found:
-            results.append(build_no_match_result(row_t, T, C, match_tags, decimal_dict))
+            remark = diagnose_no_match(row_t, scoped_C, T, C, L, max_iterations, decimal_dict)
+            results.append(build_no_match_result(row_t, T, C, match_tags, decimal_dict, remark))
+
     return results
 
 
@@ -775,20 +870,33 @@ def process_results(results, T, C, L):
     for col in [c for c in df.columns if c.endswith("Timestamp_benchmark")]:
         df[col] = df[col].fillna("BENCHMARK NOT FOUND")
 
+    # Place Timestamp_Actual, Timestamp_benchmark, and Benchmark_Remark right at the front
+    lead_cols = []
+    if "Timestamp_Actual" in df.columns:
+        lead_cols.append("Timestamp_Actual")
+    if "Timestamp_benchmark" in df.columns:
+        lead_cols.append("Timestamp_benchmark")
+    if "Benchmark_Remark" in df.columns:
+        lead_cols.append("Benchmark_Remark")
+
     actual_bench_cols = []
     for col in T.columns:
+        if col == "Timestamp":
+            continue
         if f"{col}_Actual" in df.columns:
             actual_bench_cols.append(f"{col}_Actual")
         if f"{col}_benchmark" in df.columns:
             actual_bench_cols.append(f"{col}_benchmark")
 
     for col in C.columns:
+        if col == "Timestamp":
+            continue
         if col not in T.columns and f"{col}_benchmark" in df.columns:
             actual_bench_cols.append(f"{col}_benchmark")
 
     delta_cols = sorted([c for c in df.columns if c.endswith("_delta")])
     iter_cols = sorted([c for c in df.columns if c.startswith("matched_iteration_")])
-    final_cols = actual_bench_cols + delta_cols + iter_cols
+    final_cols = lead_cols + actual_bench_cols + delta_cols + iter_cols
     if "iteration_matched" in df.columns:
         final_cols.append("iteration_matched")
     remaining = [c for c in df.columns if c not in final_cols]
@@ -856,7 +964,6 @@ def generate_plot_and_excel_bytes(df, used_L_df, plot_sheet_name="LinePlot"):
 # --------------------------------------------------------------------------- #
 @st.cache_data(show_spinner=False)
 def sample_raw() -> pd.DataFrame:
-    """Synthetic plant data (8 tags, 400 days, 30-min samples, a few gaps)."""
     rng = np.random.default_rng(42)
     end = pd.Timestamp.now().floor("30min")
     idx = pd.date_range(end=end, periods=48 * 400, freq="30min")
@@ -968,7 +1075,7 @@ def prepare_trends_df(raw: pd.DataFrame, ts_col: str, fill_mode: str) -> pd.Data
     ts = parse_ts(raw[ts_col])
     nums = {}
     for c in raw.columns:
-        if c == ts_col:
+        if c in (ts_col, "Benchmark_Remark"):
             continue
         col = raw[c]
         if pd.api.types.is_datetime64_any_dtype(col) or pd.api.types.is_bool_dtype(col):
@@ -1382,7 +1489,6 @@ def render_plantwatch_workspace() -> None:
     if "pw_merge_y_axes_quick" not in st.session_state:
         st.session_state["pw_merge_y_axes_quick"] = not st.session_state["pw_separate_axes"]
 
-    # Determine data source: LBT Linked Dataset > Uploaded File > Built-in Sample
     linked_df = st.session_state.get("pw_linked_df")
     up_bytes = st.session_state.get("pw_uploaded_bytes")
     up_name = st.session_state.get("pw_uploaded_name")
@@ -1409,7 +1515,7 @@ def render_plantwatch_workspace() -> None:
     df = prepare_trends_df(raw, ts_col, fill_mode)
     if df.empty or len(df) < 2:
         st.session_state["pw_drawer_open"] = True
-        st.error("No usable numeric tags found (needs at least 2 timestamps). Click **📂 Upload** or open **☰ Parameters**.")
+        st.error("No usable numeric tags found (needs at least 2 timestamps). Click **📂 Data Source** or open **☰ Parameters**.")
 
     tags = list(df.columns) if not df.empty else []
 
@@ -1419,7 +1525,6 @@ def render_plantwatch_workspace() -> None:
     elif tags:
         st.session_state["pw_selected_tags"] = [tags[0]]
 
-    # Top Control Bar
     c_search_drop, c_up, c_menu = st.columns([4.8, 1.0, 1.1], vertical_alignment="center")
     with c_search_drop:
         st.markdown('<div class="pw-clean-search">', unsafe_allow_html=True)
@@ -1439,7 +1544,6 @@ def render_plantwatch_workspace() -> None:
     components.html(PERSISTENT_SEARCH_JS, height=0, width=0)
 
     with c_up.popover("📂 Data Source", **BTN_KW):
-        # Quick switch between LBT datasets if available
         lbt_sources = []
         if "final_df" in st.session_state:
             lbt_sources.append("LBT Results (Optimal Benchmarks)")
@@ -1483,7 +1587,6 @@ def render_plantwatch_workspace() -> None:
     if df.empty or len(df) < 2:
         return
 
-    # Inferred Column Builder right inside PlantWatch so users can calculate & plot live
     if linked_df is not None:
         raw = render_inferred_column_builder(raw, state_key="pw_linked_df", key_prefix="pw_linked")
         df = prepare_trends_df(raw, ts_col, fill_mode)
@@ -1616,10 +1719,10 @@ def render_plantwatch_workspace() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# WORKSPACE 2: CRYO LBT BENCHMARKING STUDIO (WITH EMBEDDED PLANTWATCH & INFERRED COLS)
+# WORKSPACE 2: CRYO LBT BENCHMARKING STUDIO
 # --------------------------------------------------------------------------- #
 def render_lbt_workspace() -> None:
-    st.markdown("Upload your Excel workbook to inspect stability limits, KPI targets, iteration tolerances, create inferred columns, and trend results interactively.")
+    st.markdown("Upload your Excel workbook to inspect stability limits, KPI targets, iteration tolerances, diagnose unmatched timestamps, create inferred columns, and trend results interactively.")
 
     with st.expander("📄 Sheet Name Mapping (Optional — edit only if your workbook uses custom tab names)", expanded=False):
         s_col1, s_col2, s_col3 = st.columns(3)
@@ -1650,7 +1753,6 @@ def render_lbt_workspace() -> None:
             except Exception as e:
                 st.error(f"❌ Could not read sheets from Excel file: {e}")
 
-    # Step 2: Global Settings (Appears ONLY after file is uploaded)
     if "cfg" in st.session_state:
         cfg = st.session_state["cfg"]
         available_tags = st.session_state["available_tags"]
@@ -1664,7 +1766,6 @@ def render_lbt_workspace() -> None:
                 st.session_state["cfg"] = parse_lbt_to_state(st.session_state["L_raw"], available_tags)
                 st.rerun()
 
-        # Section A: Feed Stability & General Engine Parameters
         with st.container(border=True):
             st.markdown("**1️⃣ Feed Stability & Matching Rules**")
             c1, c2, c3, c4 = st.columns([2, 1, 1, 1])
@@ -1695,7 +1796,6 @@ def render_lbt_workspace() -> None:
                 ),
             )
 
-        # Section B: KPI Optimization & Active Match Tags
         with st.container(border=True):
             st.markdown("**2️⃣ Optimization Objective & Active Match Tags**")
             k1, k2 = st.columns([2, 1])
@@ -1727,7 +1827,6 @@ def render_lbt_workspace() -> None:
                     for it in cfg["iterations"]:
                         cfg["iterations"][it].setdefault(t, {"min": 0.0, "max": 0.0})
 
-        # Section C: User-Friendly Iteration Tolerance Editor
         with st.container(border=True):
             it_head_l, it_head_r1, it_head_r2 = st.columns([3, 1, 1])
             with it_head_l:
@@ -1797,12 +1896,11 @@ def render_lbt_workspace() -> None:
                                     label_visibility="collapsed",
                                 )
 
-        # Run Benchmarking Button
         if st.button("▶ Run Benchmarking Analysis", type="primary", **BTN_KW):
             if not cfg["tags"]:
                 st.error("❌ Please select at least one match tag before running.")
             else:
-                with st.spinner(f"Filtering stable periods and matching tolerance iterations ({date_scope})..."):
+                with st.spinner(f"Filtering stable periods, matching tolerances ({date_scope}), and diagnosing unmatched rows..."):
                     try:
                         T = st.session_state["T_raw"].copy()
                         C = st.session_state["C_raw"].copy()
@@ -1817,7 +1915,7 @@ def render_lbt_workspace() -> None:
                             C = C[C["Feed_Stable"] == "Stable"].copy()
                         stable_clean_rows = len(C)
 
-                        # 2. Match & Optimize
+                        # 2. Match, Diagnose Unmatched Rows, & Optimize
                         results = match_records(T, C, L_active, int(max_benchmarks), decimal_dict, date_scope)
                         final_df = process_results(results, T, C, L_active)
 
@@ -1840,19 +1938,16 @@ def render_lbt_workspace() -> None:
                     except Exception as e:
                         st.error(f"❌ Error during execution: {e}")
 
-    # Step 3: Results Dashboard + Inferred Column Builder + Embedded PlantWatch Trending
     if "final_df" in st.session_state:
         st.divider()
-        st.subheader("📊 Step 3: Benchmarking Results, Inferred Columns & Interactive Trending")
+        st.subheader("📊 Step 3: Benchmarking Results, Root-Cause Remarks & Interactive Trending")
 
-        # Live Inferred / Calculated Column Builder
         final_df = render_inferred_column_builder(
             st.session_state["final_df"],
             state_key="final_df",
             key_prefix="lbt_res",
         )
 
-        # Regenerate Excel export dynamically whenever inferred columns are added
         excel_bytes, _ = generate_plot_and_excel_bytes(final_df, st.session_state["used_L_df"])
         st.session_state["excel_bytes"] = excel_bytes
 
@@ -1866,7 +1961,7 @@ def render_lbt_workspace() -> None:
 
         dl_col, pw_jump_col = st.columns([3.2, 1.3], vertical_alignment="center")
         dl_col.download_button(
-            label="⬇️ Download Output Excel Report (.xlsx — lbt_input | Results + Inferred Cols | LinePlot)",
+            label="⬇️ Download Output Excel Report (.xlsx — lbt_input | Results + Remarks | LinePlot)",
             data=st.session_state["excel_bytes"],
             file_name="Cryo_LBT_Result.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1875,13 +1970,14 @@ def render_lbt_workspace() -> None:
         )
         if pw_jump_col.button("📈 Open in Full PlantWatch", **BTN_KW):
             st.session_state["pw_linked_df"] = final_df.copy()
-            st.session_state["pw_linked_src"] = "LBT Results (with Inferred Columns)"
+            st.session_state["pw_linked_src"] = "LBT Results (with Remarks & Inferred Columns)"
             st.session_state["active_workspace"] = "📈 PlantWatch Trend Explorer"
             st.session_state.pop("pw_selected_tags", None)
             st.rerun()
 
-        tab_table, tab_trend, tab_plot, tab_cfg = st.tabs([
+        tab_table, tab_unmatched, tab_trend, tab_plot, tab_cfg = st.tabs([
             "📋 Optimal Benchmark Table (Results)",
+            "🔍 Unmatched Timestamps & Root-Cause Diagnostics",
             "📈 PlantWatch Trend Explorer (Interactive)",
             "📉 Match Tag Iterations Plot (LinePlot)",
             "⚙️ Applied Config Snapshot (lbt_input)",
@@ -1890,15 +1986,24 @@ def render_lbt_workspace() -> None:
         with tab_table:
             st.dataframe(final_df, use_container_width=True, height=450)
 
+        with tab_unmatched:
+            if "iteration_matched" in final_df.columns:
+                unmatched_only = final_df[final_df["iteration_matched"] == "BENCHMARK NOT FOUND"]
+                if unmatched_only.empty:
+                    st.success("🎉 100% of test timestamps matched a valid benchmark!")
+                else:
+                    st.warning(f"⚠️ **{len(unmatched_only)}** timestamp(s) did not find a benchmark. Inspect the **`Benchmark_Remark`** column below to see which match tag blocked each row:")
+                    st.dataframe(unmatched_only, use_container_width=True, height=420)
+            else:
+                st.info("Run benchmarking analysis to inspect unmatched timestamps.")
+
         with tab_trend:
-            # Embedded PlantWatch Multi-Tag Trend Explorer directly on LBT Results
             ts_col = "Timestamp_Actual" if "Timestamp_Actual" in final_df.columns else detect_ts(final_df)
             trend_df = prepare_trends_df(final_df, ts_col, FILL_MODES[2])
             if trend_df.empty or len(trend_df) < 2:
                 st.info("At least 2 timestamp rows with numeric values are required to render interactive trends.")
             else:
                 trend_tags = list(trend_df.columns)
-                # Default to comparing Actual vs Benchmark of KPI if available
                 perf_tag = st.session_state["cfg"].get("perf_tag", "")
                 default_pair = [
                     c for c in [f"{perf_tag}_Actual", f"{perf_tag}_benchmark"] if c in trend_tags
