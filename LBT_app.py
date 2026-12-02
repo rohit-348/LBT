@@ -1,5 +1,5 @@
 """
-PlantWatch + Cryo LBT Benchmarking Studio (Unified Platform with Root-Cause Diagnostics & Summary)
+PlantWatch + Cryo LBT Benchmarking Studio (Tile Dashboard + Modal Popups + Live Progress HUD)
 Built by Rohit Tiwaskar
 
 Install:  python -m pip install "streamlit>=1.40" plotly pandas numpy matplotlib openpyxl
@@ -10,6 +10,7 @@ from __future__ import annotations
 import html
 import inspect
 import io
+import time
 import warnings
 
 import matplotlib
@@ -100,8 +101,20 @@ html, body, .stApp, .stApp p, .stApp label, .stApp button, .stApp input, .stApp 
 }
 
 .block-container {
-  padding: 0.75rem 1.4rem 1.5rem 1.4rem !important;
+  padding: 0.65rem 1.35rem 1.4rem 1.35rem !important;
   max-width: 100% !important;
+}
+
+/* Modal Backdrop Blur Effect when any popup dialog opens */
+div[data-testid="stDialog"] > div[role="dialog"] {
+  border-radius: 16px !important;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.28) !important;
+  border: 1px solid #E2E5EC !important;
+}
+div[data-baseweb="modal"] > div:first-child {
+  backdrop-filter: blur(7px) !important;
+  -webkit-backdrop-filter: blur(7px) !important;
+  background-color: rgba(15, 23, 42, 0.38) !important;
 }
 
 /* Brand & Author Signature */
@@ -110,14 +123,14 @@ html, body, .stApp, .stApp p, .stApp label, .stApp button, .stApp input, .stApp 
   flex-direction: column;
   justify-content: center;
   line-height: 1.1;
-  min-height: 2.35rem;
+  min-height: 2.2rem;
 }
 .gw-brand {
   display: flex;
   align-items: center;
   gap: .45rem;
   font-weight: 700;
-  font-size: 1.14rem;
+  font-size: 1.12rem;
   color: #44475B;
 }
 .gw-brand .dot {
@@ -139,6 +152,96 @@ html, body, .stApp, .stApp p, .stApp label, .stApp button, .stApp input, .stApp 
 .gw-author b {
   color: #5367FF;
   font-weight: 600;
+}
+
+/* Compact Tile Cards */
+.lbt-tile-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 0.35rem;
+}
+.lbt-tile-title {
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: #44475B;
+}
+.lbt-tile-badge {
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #EEF0FF;
+  color: #5367FF;
+}
+.lbt-tile-badge.ok {
+  background: #E6F8F3;
+  color: #009973;
+}
+.lbt-tile-body {
+  font-size: 0.79rem;
+  color: #5A5D6E;
+  line-height: 1.45;
+  min-height: 3.1rem;
+  margin-bottom: 0.45rem;
+}
+.lbt-tile-body b {
+  color: #44475B;
+}
+
+/* Game-Style Live Loading HUD */
+.lbt-hud-box {
+  border: 1px solid #DCE1FF;
+  background: linear-gradient(135deg, #F8F9FF 0%, #FFFFFF 100%);
+  border-radius: 14px;
+  padding: 14px 18px;
+  margin: 0.6rem 0;
+  box-shadow: 0 6px 20px rgba(83, 103, 255, 0.08);
+}
+.lbt-hud-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.lbt-hud-stage {
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: #5367FF;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.lbt-hud-eta {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: #44475B;
+  background: #EEF0FF;
+  padding: 3px 10px;
+  border-radius: 999px;
+}
+.lbt-hud-bar-bg {
+  width: 100%;
+  height: 11px;
+  background: #EAECF4;
+  border-radius: 999px;
+  overflow: hidden;
+  margin-bottom: 8px;
+}
+.lbt-hud-bar-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #5367FF 0%, #00B386 100%);
+  border-radius: 999px;
+  transition: width 0.15s ease-out;
+}
+.lbt-hud-comment {
+  font-size: 0.78rem;
+  color: #5A5D6E;
+  display: flex;
+  justify-content: space-between;
+}
+.lbt-hud-comment b {
+  color: #44475B;
 }
 
 /* Google-Style Clean Search Bar */
@@ -169,7 +272,7 @@ div[data-testid="stMultiSelect"] div[data-baseweb="select"] > div:focus-within {
 .stApp .stButton > button,
 .stApp [data-testid="stPopover"] > button {
   border-radius:10px; border:1px solid #ECEDEF; background:#fff; color:#44475B;
-  font-weight:600; padding:.3rem .75rem; font-size:.82rem; min-height:2.35rem;
+  font-weight:600; padding:.3rem .75rem; font-size:.82rem; min-height:2.25rem;
 }
 .stApp .stButton > button:hover,
 .stApp [data-testid="stPopover"] > button:hover {
@@ -316,7 +419,6 @@ def rgba(hex_color: str, a: float) -> str:
 
 
 def safe_display_df(df: pd.DataFrame) -> pd.DataFrame:
-    """Converts mixed object columns cleanly to string so st.dataframe never fails PyArrow serialization."""
     out = df.copy()
     for col in out.columns:
         if out[col].dtype == "object":
@@ -324,8 +426,22 @@ def safe_display_df(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def render_hud_html(stage_text: str, pct: int, eta_text: str, left_comment: str, right_comment: str) -> str:
+    pct_clamped = max(0, min(100, int(pct)))
+    return (
+        f'<div class="lbt-hud-box">'
+        f'<div class="lbt-hud-top">'
+        f'<div class="lbt-hud-stage">⚡ {esc(stage_text)}</div>'
+        f'<div class="lbt-hud-eta">{pct_clamped}% · {esc(eta_text)}</div>'
+        f'</div>'
+        f'<div class="lbt-hud-bar-bg"><div class="lbt-hud-bar-fill" style="width:{pct_clamped}%"></div></div>'
+        f'<div class="lbt-hud-comment"><span>{left_comment}</span><span>{right_comment}</span></div>'
+        f'</div>'
+    )
+
+
 # --------------------------------------------------------------------------- #
-# Inferred / Calculated Column Engine (Arithmetic & Formula Operations)
+# Inferred / Calculated Column Engine
 # --------------------------------------------------------------------------- #
 def apply_inferred_column(
     df: pd.DataFrame,
@@ -501,7 +617,7 @@ def render_inferred_column_builder(df: pd.DataFrame, state_key: str, key_prefix:
 
 
 # --------------------------------------------------------------------------- #
-# CORE LBT PROCESSING FUNCTIONS + ROOT-CAUSE DIAGNOSTICS & SUMMARY
+# CORE LBT PROCESSING FUNCTIONS + ROOT-CAUSE DIAGNOSTICS
 # --------------------------------------------------------------------------- #
 def load_sheets(uploaded_file, sheet_t, sheet_c, sheet_l):
     T = pd.read_excel(uploaded_file, sheet_name=sheet_t)
@@ -621,10 +737,6 @@ def diagnose_no_match(
     max_iterations: int,
     decimal_dict: dict,
 ) -> tuple[str, str, list[str], str]:
-    """
-    Identifies the exact match tag(s) preventing a benchmark match at the widest tolerance iteration:
-    Returns (tag_failed_str, detailed_remark, list_of_blocking_tags, failure_category).
-    """
     if scoped_C.empty:
         return (
             "Date Scope / Stability Filter",
@@ -660,7 +772,7 @@ def diagnose_no_match(
             "Null/Missing Test Input",
         )
 
-    # 1. Individual tag check (tags with 0 matches even on their own)
+    # 1. Solo tag check
     solo_blockers = []
     solo_tag_names = []
     for col, min_tol, max_tol in valid_rules:
@@ -684,7 +796,7 @@ def diagnose_no_match(
             "Solo Tag Out-of-Range (0 matches alone)",
         )
 
-    # 2. Leave-one-out combination check (which single tag, when skipped, unlocks a match?)
+    # 2. Leave-one-out combination check
     unlocking_tags = []
     unlocking_tag_names = []
     for idx_skip, (skip_col, _, _) in enumerate(valid_rules):
@@ -707,7 +819,7 @@ def diagnose_no_match(
             "Combination Bottleneck (Matches if excluded)",
         )
 
-    # 3. Sequential cumulative filtering order (exact tag where candidate rows drop to 0)
+    # 3. Sequential cumulative filtering order
     sub = scoped_C
     passed_so_far = []
     for col, min_tol, max_tol in valid_rules:
@@ -813,7 +925,8 @@ def build_no_match_result(row_t, T, C, match_tags, decimal_dict, tag_failed_text
     return result
 
 
-def match_records(T, C, L, max_benchmarks, decimal_dict, date_scope):
+def match_records_with_hud(T, C, L, max_benchmarks, decimal_dict, date_scope, hud_slot, t_start):
+    """Runs LBT matching with real-time game-style progress HUD updates."""
     results = []
     match_tags = L["Match_tags"].dropna().unique().tolist()
     iter_series = pd.to_numeric(L["Iteration No"], errors="coerce").dropna()
@@ -822,8 +935,12 @@ def match_records(T, C, L, max_benchmarks, decimal_dict, date_scope):
     max_iterations = int(iter_series.max())
 
     C_dates = C["Timestamp"].dt.date
+    total_rows = len(T)
+    matched_so_far = 0
+    unmatched_so_far = 0
+    update_step = max(1, total_rows // 40)
 
-    for _, row_t in T.iterrows():
+    for idx, (_, row_t) in enumerate(T.iterrows(), start=1):
         match_found = False
         test_ts = row_t.get("Timestamp", pd.NaT)
 
@@ -866,11 +983,13 @@ def match_records(T, C, L, max_benchmarks, decimal_dict, date_scope):
                 ]
             if not filtered_C.empty:
                 match_found = True
+                matched_so_far += 1
                 for _, matched_row in filtered_C.head(max_benchmarks).iterrows():
                     results.append(build_result(row_t, matched_row, T, C, L, match_tags, decimal_dict, iteration))
                 break
 
         if not match_found:
+            unmatched_so_far += 1
             tag_failed_text, remark, blocking_tags, fail_cat = diagnose_no_match(
                 row_t, scoped_C, T, C, L, max_iterations, decimal_dict
             )
@@ -878,6 +997,24 @@ def match_records(T, C, L, max_benchmarks, decimal_dict, date_scope):
                 build_no_match_result(
                     row_t, T, C, match_tags, decimal_dict, tag_failed_text, remark, blocking_tags, fail_cat
                 )
+            )
+
+        if idx == 1 or idx == total_rows or (idx % update_step == 0):
+            elapsed = max(0.01, time.perf_counter() - t_start)
+            rate = idx / elapsed
+            rem_sec = (total_rows - idx) / rate if rate > 0 else 0.0
+            eta_str = f"~{rem_sec:.1f}s remaining" if rem_sec >= 0.5 else "Almost done..."
+            pct = 15 + int((idx / max(1, total_rows)) * 65)
+            ts_label = str(test_ts)[:16] if pd.notnull(test_ts) else f"Row {idx}"
+            hud_slot.markdown(
+                render_hud_html(
+                    stage_text=f"Stage 2 / 4 — Tolerance Matching & Root-Cause Diagnostics (Row {idx:,} of {total_rows:,})",
+                    pct=pct,
+                    eta_text=eta_str,
+                    left_comment=f"Evaluating Timestamp: <b>{esc(ts_label)}</b>",
+                    right_comment=f"Matched: <b>{matched_so_far}</b> &nbsp;|&nbsp; Unmatched: <b>{unmatched_so_far}</b>",
+                ),
+                unsafe_allow_html=True,
             )
 
     return results
@@ -922,10 +1059,6 @@ def filter_optimal_rows(df, L):
 
 
 def build_failure_summary_df(final_df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Aggregates unmatched timestamps by the exact Match Tag(s) that caused BENCHMARK NOT FOUND.
-    (Without sample timestamps column).
-    """
     if "iteration_matched" not in final_df.columns:
         return pd.DataFrame()
 
@@ -972,11 +1105,10 @@ def process_results(results, T, C, L):
     for col in [c for c in df.columns if c.endswith("Timestamp_benchmark")]:
         df[col] = df[col].astype("object").fillna("BENCHMARK NOT FOUND")
 
-    # Place Timestamp_Actual, Timestamp_benchmark, Tag_Failed, and Benchmark_Remark right at the front
-    lead_cols = []
-    for c in ["Timestamp_Actual", "Timestamp_benchmark", "Tag_Failed", "Benchmark_Remark"]:
-        if c in df.columns:
-            lead_cols.append(c)
+    lead_cols = [
+        c for c in ["Timestamp_Actual", "Timestamp_benchmark", "Tag_Failed", "Benchmark_Remark"]
+        if c in df.columns
+    ]
 
     actual_bench_cols = []
     for col in T.columns:
@@ -1823,238 +1955,425 @@ def render_plantwatch_workspace() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# WORKSPACE 2: CRYO LBT BENCHMARKING STUDIO
+# MODAL POPUPS FOR LBT CONFIGURATION TILES (BLURS BACKGROUND)
+# --------------------------------------------------------------------------- #
+@st.dialog("📥 Upload Input Excel Workbook", width="large")
+def modal_upload_excel() -> None:
+    st.caption("Select your Excel workbook containing `test_data`, `clean_data`, and `lbt_input` sheets.")
+    c1, c2, c3 = st.columns(3)
+    sheet_t = c1.text_input("Test Data Sheet", value=st.session_state.get("sheet_t", "test_data"))
+    sheet_c = c2.text_input("Clean Data Sheet", value=st.session_state.get("sheet_c", "clean_data"))
+    sheet_l = c3.text_input("LBT Config Sheet", value=st.session_state.get("sheet_l", "lbt_input"))
+
+    up_file = st.file_uploader("Choose Excel File (.xlsx / .xls)", type=["xlsx", "xls"], key="modal_lbt_uploader")
+    if up_file is not None:
+        try:
+            T_raw, C_raw, L_raw = load_sheets(up_file, sheet_t, sheet_c, sheet_l)
+            available_tags = [c for c in C_raw.columns if c != "Timestamp"]
+            parsed_cfg = parse_lbt_to_state(L_raw, available_tags)
+
+            st.session_state["uploaded_filename"] = up_file.name
+            st.session_state["sheet_t"] = sheet_t
+            st.session_state["sheet_c"] = sheet_c
+            st.session_state["sheet_l"] = sheet_l
+            st.session_state["T_raw"] = T_raw
+            st.session_state["C_raw"] = C_raw
+            st.session_state["L_raw"] = L_raw
+            st.session_state["available_tags"] = available_tags
+            st.session_state["cfg"] = parsed_cfg
+
+            # Initialize default stability & matching settings
+            st.session_state["lbt_feed_tag"] = "feed_MMSCFD" if "feed_MMSCFD" in available_tags else available_tags[0]
+            st.session_state.setdefault("lbt_feed_min", 180.0)
+            st.session_state.setdefault("lbt_feed_max", 250.0)
+            st.session_state.setdefault("lbt_max_benchmarks", 10)
+            st.session_state.setdefault("lbt_date_scope", DATE_SCOPE_OPTIONS[0])
+            st.session_state.pop("final_df", None)
+            st.success(f"Loaded **{up_file.name}** ({len(T_raw):,} test rows, {len(C_raw):,} clean rows).")
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"❌ Could not read sheets: {exc}")
+
+    if st.button("OK", type="primary", **BTN_KW):
+        st.rerun()
+
+
+@st.dialog("1️⃣ Feed Stability & Matching Rules", width="large")
+def modal_feed_stability() -> None:
+    available_tags = st.session_state["available_tags"]
+    cur_feed = st.session_state.get("lbt_feed_tag", available_tags[0])
+    feed_idx = available_tags.index(cur_feed) if cur_feed in available_tags else 0
+
+    c1, c2, c3, c4 = st.columns([2, 1, 1, 1])
+    new_feed = c1.selectbox(
+        "Feed Stability Tag",
+        options=available_tags,
+        index=feed_idx,
+        help="Column in clean_data used to filter stable historical operating periods.",
+    )
+    new_min = c2.number_input("Min Stable Feed", value=float(st.session_state.get("lbt_feed_min", 180.0)), step=5.0)
+    new_max = c3.number_input("Max Stable Feed", value=float(st.session_state.get("lbt_feed_max", 250.0)), step=5.0)
+    new_max_b = c4.number_input(
+        "Max Benchmarks / Match",
+        min_value=1,
+        max_value=100,
+        value=int(st.session_state.get("lbt_max_benchmarks", 10)),
+        step=1,
+    )
+
+    cur_scope = st.session_state.get("lbt_date_scope", DATE_SCOPE_OPTIONS[0])
+    scope_idx = DATE_SCOPE_OPTIONS.index(cur_scope) if cur_scope in DATE_SCOPE_OPTIONS else 0
+    new_scope = st.radio(
+        "Benchmark Date Scope",
+        options=DATE_SCOPE_OPTIONS,
+        index=scope_idx,
+        help="Choose which calendar dates in clean_data can be searched for each test record.",
+    )
+
+    if st.button("OK — Apply Stability & Matching Rules", type="primary", **BTN_KW):
+        st.session_state["lbt_feed_tag"] = new_feed
+        st.session_state["lbt_feed_min"] = new_min
+        st.session_state["lbt_feed_max"] = new_max
+        st.session_state["lbt_max_benchmarks"] = new_max_b
+        st.session_state["lbt_date_scope"] = new_scope
+        st.rerun()
+
+
+@st.dialog("2️⃣ Optimization Objective & Active Match Tags", width="large")
+def modal_optimization_objective() -> None:
+    cfg = st.session_state["cfg"]
+    available_tags = st.session_state["available_tags"]
+
+    k1, k2 = st.columns([2, 1])
+    perf_idx = available_tags.index(cfg["perf_tag"]) if cfg["perf_tag"] in available_tags else 0
+    new_perf = k1.selectbox(
+        "Target Performance Tag (KPI)",
+        options=available_tags,
+        index=perf_idx,
+        help="Benchmark parameter used to pick the single optimal historical row per timestamp.",
+    )
+    dir_opts = ["minimize", "maximize"]
+    new_dir = k2.selectbox(
+        "Optimization Direction",
+        options=dir_opts,
+        index=dir_opts.index(cfg["direction"]),
+    )
+
+    new_tags = st.multiselect(
+        "Active Match Tags (Tags compared across iterations)",
+        options=available_tags,
+        default=[t for t in cfg["tags"] if t in available_tags],
+    )
+
+    if st.button("OK — Save Objective & Match Tags", type="primary", **BTN_KW):
+        cfg["perf_tag"] = new_perf
+        cfg["direction"] = new_dir
+        cfg["tags"] = new_tags
+        for t in new_tags:
+            cfg["decimals"].setdefault(t, 2)
+            for it in cfg["iterations"]:
+                cfg["iterations"][it].setdefault(t, {"min": 0.0, "max": 0.0})
+        st.rerun()
+
+
+# --------------------------------------------------------------------------- #
+# WORKSPACE 2: CRYO LBT BENCHMARKING STUDIO (TILE DASHBOARD)
 # --------------------------------------------------------------------------- #
 def render_lbt_workspace() -> None:
-    st.markdown("Upload your Excel workbook to inspect stability limits, KPI targets, iteration tolerances, diagnose unmatched timestamps, create inferred columns, and trend results interactively.")
+    has_data = "cfg" in st.session_state
 
-    with st.expander("📄 Sheet Name Mapping (Optional — edit only if your workbook uses custom tab names)", expanded=False):
-        s_col1, s_col2, s_col3 = st.columns(3)
-        with s_col1:
-            sheet_t = st.text_input("Test Data Sheet", value="test_data")
-        with s_col2:
-            sheet_c = st.text_input("Clean Data Sheet", value="clean_data")
-        with s_col3:
-            sheet_l = st.text_input("LBT Config Sheet", value="lbt_input")
+    # ---- Top Row: 3 Compact Tiles (Upload | Feed Stability | Optimization Objective) ---- #
+    t_col1, t_col2, t_col3 = st.columns(3, gap="medium")
 
-    uploaded_file = st.file_uploader("📥 Step 1: Upload Input Excel File (.xlsx)", type=["xlsx", "xls"], key="lbt_uploader")
+    # Tile 1: Upload File
+    with t_col1:
+        with st.container(border=True):
+            if has_data:
+                fname = esc(st.session_state.get("uploaded_filename", "Workbook.xlsx"))
+                t_len = len(st.session_state["T_raw"])
+                c_len = len(st.session_state["C_raw"])
+                st.markdown(
+                    f'<div class="lbt-tile-header">'
+                    f'<span class="lbt-tile-title">📥 Input Excel Workbook</span>'
+                    f'<span class="lbt-tile-badge ok">Loaded</span>'
+                    f'</div>'
+                    f'<div class="lbt-tile-body">'
+                    f'File: <b>{fname}</b><br>'
+                    f'Test rows: <b>{t_len:,}</b> &nbsp;·&nbsp; Clean rows: <b>{c_len:,}</b>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    '<div class="lbt-tile-header">'
+                    '<span class="lbt-tile-title">📥 Input Excel Workbook</span>'
+                    '<span class="lbt-tile-badge">Step 1</span>'
+                    '</div>'
+                    '<div class="lbt-tile-body">'
+                    'No workbook uploaded yet.<br>Click below to upload <b>.xlsx</b> &amp; configure sheets.'
+                    '</div>',
+                    unsafe_allow_html=True,
+                )
+            if st.button("📂 Upload / Change Excel", key="open_upload_modal", type="primary" if not has_data else "secondary", **BTN_KW):
+                modal_upload_excel()
 
-    if uploaded_file is not None:
-        file_id = f"{uploaded_file.name}_{uploaded_file.size}"
-        if st.session_state.get("current_file_id") != file_id:
-            try:
-                T_raw, C_raw, L_raw = load_sheets(uploaded_file, sheet_t, sheet_c, sheet_l)
-                available_tags = [c for c in C_raw.columns if c != "Timestamp"]
-                parsed_cfg = parse_lbt_to_state(L_raw, available_tags)
+    # Tile 2: Feed Stability & Matching Rules
+    with t_col2:
+        with st.container(border=True):
+            if has_data:
+                f_tag = esc(st.session_state.get("lbt_feed_tag", "feed_MMSCFD"))
+                f_min = st.session_state.get("lbt_feed_min", 180.0)
+                f_max = st.session_state.get("lbt_feed_max", 250.0)
+                scope_short = st.session_state.get("lbt_date_scope", DATE_SCOPE_OPTIONS[0]).split("(")[0].strip()
+                st.markdown(
+                    f'<div class="lbt-tile-header">'
+                    f'<span class="lbt-tile-title">1️⃣ Feed Stability &amp; Rules</span>'
+                    f'<span class="lbt-tile-badge ok">Configured</span>'
+                    f'</div>'
+                    f'<div class="lbt-tile-body">'
+                    f'Feed: <b>{f_tag}</b> [<b>{f_min}</b> – <b>{f_max}</b>]<br>'
+                    f'Scope: <b>{esc(scope_short)}</b>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    '<div class="lbt-tile-header">'
+                    '<span class="lbt-tile-title">1️⃣ Feed Stability &amp; Rules</span>'
+                    '<span class="lbt-tile-badge">Locked</span>'
+                    '</div>'
+                    '<div class="lbt-tile-body">'
+                    'Configure feed stability range, max benchmarks, and date scope.<br><i>Upload workbook first.</i>'
+                    '</div>',
+                    unsafe_allow_html=True,
+                )
+            if st.button("⚙️ Edit Stability & Rules", key="open_stab_modal", disabled=not has_data, **BTN_KW):
+                modal_feed_stability()
 
-                st.session_state["current_file_id"] = file_id
-                st.session_state["T_raw"] = T_raw
-                st.session_state["C_raw"] = C_raw
-                st.session_state["L_raw"] = L_raw
-                st.session_state["available_tags"] = available_tags
-                st.session_state["cfg"] = parsed_cfg
-                st.session_state.pop("final_df", None)
-            except Exception as e:
-                st.error(f"❌ Could not read sheets from Excel file: {e}")
+    # Tile 3: Optimization Objective & Active Match Tags
+    with t_col3:
+        with st.container(border=True):
+            if has_data:
+                cfg = st.session_state["cfg"]
+                p_tag = esc(cfg.get("perf_tag", ""))
+                p_dir = esc(cfg.get("direction", "minimize")).upper()
+                n_mtags = len(cfg.get("tags", []))
+                st.markdown(
+                    f'<div class="lbt-tile-header">'
+                    f'<span class="lbt-tile-title">2️⃣ Objective &amp; Match Tags</span>'
+                    f'<span class="lbt-tile-badge ok">{n_mtags} Tags</span>'
+                    f'</div>'
+                    f'<div class="lbt-tile-body">'
+                    f'KPI: <b>{p_tag}</b> (<b>{p_dir}</b>)<br>'
+                    f'Active Match Tags: <b>{n_mtags} selected</b>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    '<div class="lbt-tile-header">'
+                    '<span class="lbt-tile-title">2️⃣ Objective &amp; Match Tags</span>'
+                    '<span class="lbt-tile-badge">Locked</span>'
+                    '</div>'
+                    '<div class="lbt-tile-body">'
+                    'Select target KPI, optimization direction, and active match tags.<br><i>Upload workbook first.</i>'
+                    '</div>',
+                    unsafe_allow_html=True,
+                )
+            if st.button("🎯 Edit Objective & Tags", key="open_obj_modal", disabled=not has_data, **BTN_KW):
+                modal_optimization_objective()
 
-    if "cfg" in st.session_state:
-        cfg = st.session_state["cfg"]
-        available_tags = st.session_state["available_tags"]
+    if not has_data:
+        return
 
-        st.divider()
-        top_bar_l, top_bar_r = st.columns([4, 1])
-        with top_bar_l:
-            st.subheader("⚙️ Step 2: Global Settings & Iteration Tolerances")
-        with top_bar_r:
-            if st.button("↺ Reset All to Excel Defaults", **BTN_KW):
-                st.session_state["cfg"] = parse_lbt_to_state(st.session_state["L_raw"], available_tags)
+    # ---- Full-Width Tile: Iteration Tolerance Windows ---- #
+    cfg = st.session_state["cfg"]
+    available_tags = st.session_state["available_tags"]
+
+    with st.container(border=True):
+        it_head_l, it_r1, it_r2, it_r3 = st.columns([3.2, 1.0, 1.1, 1.1], vertical_alignment="center")
+        it_head_l.markdown(
+            "**3️⃣ Iteration Tolerance Windows** &nbsp; "
+            "<span style='font-size:0.78rem;color:#7C7E8C;'>Adjust allowable negative (- Min) and positive (+ Max) deviations per iteration</span>",
+            unsafe_allow_html=True,
+        )
+        if it_r1.button("➕ Add Iter", **BTN_KW):
+            existing_iters = sorted(cfg["iterations"].keys())
+            new_it = (existing_iters[-1] + 1) if existing_iters else 1
+            prev_it = existing_iters[-1] if existing_iters else None
+            cfg["iterations"][new_it] = {}
+            for t in cfg["tags"]:
+                if prev_it is not None and t in cfg["iterations"][prev_it]:
+                    cfg["iterations"][new_it][t] = {
+                        "min": round(cfg["iterations"][prev_it][t]["min"] * 1.5, 4),
+                        "max": round(cfg["iterations"][prev_it][t]["max"] * 1.5, 4),
+                    }
+                else:
+                    cfg["iterations"][new_it][t] = {"min": 0.0, "max": 0.0}
+            st.rerun()
+
+        if len(cfg["iterations"]) > 1:
+            if it_r2.button("🗑️ Remove Last", **BTN_KW):
+                last_it = max(cfg["iterations"].keys())
+                del cfg["iterations"][last_it]
                 st.rerun()
 
-        with st.container(border=True):
-            st.markdown("**1️⃣ Feed Stability & Matching Rules**")
-            c1, c2, c3, c4 = st.columns([2, 1, 1, 1])
-            with c1:
-                default_feed_idx = available_tags.index("feed_MMSCFD") if "feed_MMSCFD" in available_tags else 0
-                feed_tag = st.selectbox(
-                    "Feed Stability Tag",
-                    options=available_tags if available_tags else ["feed_MMSCFD"],
-                    index=default_feed_idx,
-                    help="Column in clean_data used to filter stable historical operating periods.",
-                )
-            with c2:
-                feed_min = st.number_input("Min Stable Feed", value=180.0, step=5.0)
-            with c3:
-                feed_max = st.number_input("Max Stable Feed", value=250.0, step=5.0)
-            with c4:
-                max_benchmarks = st.number_input("Max Benchmarks / Match", min_value=1, max_value=100, value=10, step=1)
+        if it_r3.button("↺ Reset Defaults", **BTN_KW):
+            st.session_state["cfg"] = parse_lbt_to_state(st.session_state["L_raw"], available_tags)
+            st.rerun()
 
-            date_scope = st.radio(
-                "Benchmark Date Scope",
-                options=DATE_SCOPE_OPTIONS,
-                index=0,
-                horizontal=True,
-                help=(
-                    "Choose which dates in clean_data can be searched for each test record: "
-                    "only past dates (< test date), any date other than the test date (!= test date), "
-                    "or all dates in clean_data."
-                ),
-            )
+        sorted_iters = sorted(cfg["iterations"].keys())
+        if not cfg["tags"]:
+            st.warning("⚠️ Please select at least one Active Match Tag in Tile 2.")
+        else:
+            iter_tabs = st.tabs([f"Iteration {it}" for it in sorted_iters])
+            for idx, it in enumerate(sorted_iters):
+                with iter_tabs[idx]:
+                    h_tag, h_dec, h_min, h_max = st.columns([3, 1, 1.5, 1.5])
+                    h_tag.markdown("**Process Tag**")
+                    h_dec.markdown("**Decimals**")
+                    h_min.markdown("**Min Tolerance (-)**")
+                    h_max.markdown("**Max Tolerance (+)**")
 
-        with st.container(border=True):
-            st.markdown("**2️⃣ Optimization Objective & Active Match Tags**")
-            k1, k2 = st.columns([2, 1])
-            with k1:
-                perf_idx = available_tags.index(cfg["perf_tag"]) if cfg["perf_tag"] in available_tags else 0
-                cfg["perf_tag"] = st.selectbox(
-                    "Target Performance Tag (KPI)",
-                    options=available_tags,
-                    index=perf_idx,
-                    help="The benchmark parameter used to pick the single best historical row per timestamp.",
-                )
-            with k2:
-                dir_opts = ["minimize", "maximize"]
-                cfg["direction"] = st.selectbox(
-                    "Optimization Direction",
-                    options=dir_opts,
-                    index=dir_opts.index(cfg["direction"]),
-                )
-
-            selected_tags = st.multiselect(
-                "Active Match Tags (Tags compared across iterations)",
-                options=available_tags,
-                default=[t for t in cfg["tags"] if t in available_tags],
-            )
-            if selected_tags != cfg["tags"]:
-                cfg["tags"] = selected_tags
-                for t in selected_tags:
-                    cfg["decimals"].setdefault(t, 2)
-                    for it in cfg["iterations"]:
-                        cfg["iterations"][it].setdefault(t, {"min": 0.0, "max": 0.0})
-
-        with st.container(border=True):
-            it_head_l, it_head_r1, it_head_r2 = st.columns([3, 1, 1])
-            with it_head_l:
-                st.markdown("**3️⃣ Iteration Tolerance Windows**")
-                st.caption("Select an iteration tab below to adjust the allowable negative (`- Min`) and positive (`+ Max`) deviation for each tag.")
-            with it_head_r1:
-                if st.button("➕ Add Iteration", **BTN_KW):
-                    existing_iters = sorted(cfg["iterations"].keys())
-                    new_it = (existing_iters[-1] + 1) if existing_iters else 1
-                    prev_it = existing_iters[-1] if existing_iters else None
-                    cfg["iterations"][new_it] = {}
                     for t in cfg["tags"]:
-                        if prev_it is not None and t in cfg["iterations"][prev_it]:
-                            cfg["iterations"][new_it][t] = {
-                                "min": round(cfg["iterations"][prev_it][t]["min"] * 1.5, 4),
-                                "max": round(cfg["iterations"][prev_it][t]["max"] * 1.5, 4),
-                            }
-                        else:
-                            cfg["iterations"][new_it][t] = {"min": 0.0, "max": 0.0}
-                    st.rerun()
-            with it_head_r2:
-                if len(cfg["iterations"]) > 1:
-                    if st.button("🗑️ Remove Last Iteration", **BTN_KW):
-                        last_it = max(cfg["iterations"].keys())
-                        del cfg["iterations"][last_it]
-                        st.rerun()
+                        r_tag, r_dec, r_min, r_max = st.columns([3, 1, 1.5, 1.5])
+                        with r_tag:
+                            st.markdown(f"<div style='padding-top: 6px; font-weight: 500; font-size: 0.86rem;'>{t}</div>", unsafe_allow_html=True)
+                        with r_dec:
+                            cfg["decimals"][t] = st.number_input(
+                                f"dec_{it}_{t}",
+                                min_value=0,
+                                max_value=8,
+                                value=int(cfg["decimals"].get(t, 2)),
+                                step=1,
+                                label_visibility="collapsed",
+                            )
+                        with r_min:
+                            cfg["iterations"][it][t]["min"] = st.number_input(
+                                f"min_{it}_{t}",
+                                value=float(cfg["iterations"][it][t]["min"]),
+                                format="%.4f",
+                                label_visibility="collapsed",
+                            )
+                        with r_max:
+                            cfg["iterations"][it][t]["max"] = st.number_input(
+                                f"max_{it}_{t}",
+                                value=float(cfg["iterations"][it][t]["max"]),
+                                format="%.4f",
+                                label_visibility="collapsed",
+                            )
 
-            sorted_iters = sorted(cfg["iterations"].keys())
-            if not cfg["tags"]:
-                st.warning("⚠️ Please select at least one Active Match Tag above.")
-            else:
-                iter_tabs = st.tabs([f"Iteration {it}" for it in sorted_iters])
+    # ---- Run Button & Game-Style Live Execution Progress HUD ---- #
+    run_clicked = st.button("▶ Run Benchmarking Analysis", type="primary", **BTN_KW)
+    hud_placeholder = st.empty()
 
-                for idx, it in enumerate(sorted_iters):
-                    with iter_tabs[idx]:
-                        h_tag, h_dec, h_min, h_max = st.columns([3, 1, 1.5, 1.5])
-                        h_tag.markdown("**Process Tag**")
-                        h_dec.markdown("**Decimals**")
-                        h_min.markdown("**Min Tolerance (-)**")
-                        h_max.markdown("**Max Tolerance (+)**")
+    if run_clicked:
+        if not cfg["tags"]:
+            st.error("❌ Please select at least one match tag before running.")
+        else:
+            try:
+                t_start = time.perf_counter()
+                feed_tag = st.session_state.get("lbt_feed_tag", available_tags[0])
+                feed_min = float(st.session_state.get("lbt_feed_min", 180.0))
+                feed_max = float(st.session_state.get("lbt_feed_max", 250.0))
+                max_benchmarks = int(st.session_state.get("lbt_max_benchmarks", 10))
+                date_scope = st.session_state.get("lbt_date_scope", DATE_SCOPE_OPTIONS[0])
 
-                        for t in cfg["tags"]:
-                            r_tag, r_dec, r_min, r_max = st.columns([3, 1, 1.5, 1.5])
-                            with r_tag:
-                                st.markdown(f"<div style='padding-top: 8px; font-weight: 500;'>{t}</div>", unsafe_allow_html=True)
-                            with r_dec:
-                                cfg["decimals"][t] = st.number_input(
-                                    f"dec_{it}_{t}",
-                                    min_value=0,
-                                    max_value=8,
-                                    value=int(cfg["decimals"].get(t, 2)),
-                                    step=1,
-                                    label_visibility="collapsed",
-                                )
-                            with r_min:
-                                cfg["iterations"][it][t]["min"] = st.number_input(
-                                    f"min_{it}_{t}",
-                                    value=float(cfg["iterations"][it][t]["min"]),
-                                    format="%.4f",
-                                    label_visibility="collapsed",
-                                )
-                            with r_max:
-                                cfg["iterations"][it][t]["max"] = st.number_input(
-                                    f"max_{it}_{t}",
-                                    value=float(cfg["iterations"][it][t]["max"]),
-                                    format="%.4f",
-                                    label_visibility="collapsed",
-                                )
+                # Stage 1: Stability Filtering
+                hud_placeholder.markdown(
+                    render_hud_html(
+                        stage_text="Stage 1 / 4 — Applying Feed Stability Filter",
+                        pct=10,
+                        eta_text="Initializing...",
+                        left_comment=f"Filtering <b>{esc(feed_tag)}</b> between <b>{feed_min}</b> and <b>{feed_max}</b>",
+                        right_comment=f"Baseline rows: <b>{len(st.session_state['C_raw']):,}</b>",
+                    ),
+                    unsafe_allow_html=True,
+                )
 
-        if st.button("▶ Run Benchmarking Analysis", type="primary", **BTN_KW):
-            if not cfg["tags"]:
-                st.error("❌ Please select at least one match tag before running.")
-            else:
-                with st.spinner(f"Filtering stable periods, matching tolerances ({date_scope}), and diagnosing unmatched rows..."):
-                    try:
-                        T = st.session_state["T_raw"].copy()
-                        C = st.session_state["C_raw"].copy()
-                        L_active = build_lbt_df_from_state(cfg)
-                        decimal_dict = {t: int(cfg["decimals"][t]) for t in cfg["tags"]}
+                T = st.session_state["T_raw"].copy()
+                C = st.session_state["C_raw"].copy()
+                L_active = build_lbt_df_from_state(cfg)
+                decimal_dict = {t: int(cfg["decimals"][t]) for t in cfg["tags"]}
+                total_clean_rows = len(C)
 
-                        total_clean_rows = len(C)
+                C = add_feed_stability(C, feed_col=feed_tag, min_val=feed_min, max_val=feed_max)
+                if "Feed_Stable" in C.columns:
+                    C = C[C["Feed_Stable"] == "Stable"].copy()
+                stable_clean_rows = len(C)
 
-                        # 1. Stability Filter
-                        C = add_feed_stability(C, feed_col=feed_tag, min_val=feed_min, max_val=feed_max)
-                        if "Feed_Stable" in C.columns:
-                            C = C[C["Feed_Stable"] == "Stable"].copy()
-                        stable_clean_rows = len(C)
+                # Stage 2: Row-by-Row Tolerance Matching & Diagnostics
+                results = match_records_with_hud(
+                    T, C, L_active, max_benchmarks, decimal_dict, date_scope, hud_placeholder, t_start
+                )
 
-                        # 2. Match, Diagnose Unmatched Rows, & Optimize
-                        results = match_records(T, C, L_active, int(max_benchmarks), decimal_dict, date_scope)
-                        final_df = process_results(results, T, C, L_active)
-                        failure_summary_df = build_failure_summary_df(final_df)
+                # Stage 3: Optimal KPI Selection
+                hud_placeholder.markdown(
+                    render_hud_html(
+                        stage_text="Stage 3 / 4 — Selecting Optimal Benchmarks & Building Failure Summary",
+                        pct=86,
+                        eta_text="~0.5s remaining",
+                        left_comment=f"Optimizing KPI <b>{esc(cfg['perf_tag'])}</b> ({esc(cfg['direction'])})",
+                        right_comment="Compiling Tag_Failed &amp; Failure_Summary",
+                    ),
+                    unsafe_allow_html=True,
+                )
+                final_df = process_results(results, T, C, L_active)
+                failure_summary_df = build_failure_summary_df(final_df)
 
-                        # 3. Generate Plot & Output Excel
-                        excel_bytes, fig = generate_plot_and_excel_bytes(final_df, L_active, failure_summary_df)
+                # Stage 4: Excel Report & LinePlot Rendering
+                hud_placeholder.markdown(
+                    render_hud_html(
+                        stage_text="Stage 4 / 4 — Generating 4-Sheet Excel Report & Iteration LinePlot",
+                        pct=95,
+                        eta_text="Finalizing...",
+                        left_comment="Rendering Matplotlib chart &amp; formatting workbook sheets",
+                        right_comment="Almost ready",
+                    ),
+                    unsafe_allow_html=True,
+                )
+                excel_bytes, fig = generate_plot_and_excel_bytes(final_df, L_active, failure_summary_df)
 
-                        st.session_state["final_df"] = final_df
-                        st.session_state["failure_summary_df"] = failure_summary_df
-                        st.session_state["used_L_df"] = L_active
-                        st.session_state["excel_bytes"] = excel_bytes
-                        st.session_state["fig"] = fig
-                        st.session_state["metrics"] = {
-                            "test_rows": len(T),
-                            "stable_rows": stable_clean_rows,
-                            "total_clean": total_clean_rows,
-                            "matched_rows": int((final_df["iteration_matched"].astype(str) != "BENCHMARK NOT FOUND").sum())
-                            if "iteration_matched" in final_df.columns else 0,
-                        }
-                        st.success(f"✅ Benchmarking analysis completed using scope: {date_scope}")
+                total_elapsed = time.perf_counter() - t_start
+                matched_rows = (
+                    int((final_df["iteration_matched"].astype(str) != "BENCHMARK NOT FOUND").sum())
+                    if "iteration_matched" in final_df.columns else 0
+                )
 
-                    except Exception as e:
-                        st.exception(e)
+                hud_placeholder.markdown(
+                    render_hud_html(
+                        stage_text=f"Completed in {total_elapsed:.2f}s — Benchmarking Analysis Ready",
+                        pct=100,
+                        eta_text="Done",
+                        left_comment=f"Scope: <b>{esc(date_scope)}</b>",
+                        right_comment=f"Matched: <b>{matched_rows}</b> / <b>{len(T)}</b> test records",
+                    ),
+                    unsafe_allow_html=True,
+                )
 
-    # Step 3: Results Dashboard
+                st.session_state["final_df"] = final_df
+                st.session_state["failure_summary_df"] = failure_summary_df
+                st.session_state["used_L_df"] = L_active
+                st.session_state["excel_bytes"] = excel_bytes
+                st.session_state["fig"] = fig
+                st.session_state["metrics"] = {
+                    "test_rows": len(T),
+                    "stable_rows": stable_clean_rows,
+                    "total_clean": total_clean_rows,
+                    "matched_rows": matched_rows,
+                }
+
+            except Exception as e:
+                hud_placeholder.empty()
+                st.exception(e)
+
+    # ---- Step 4: Results Dashboard ---- #
     if "final_df" in st.session_state and st.session_state["final_df"] is not None:
         st.divider()
-        st.subheader("📊 Step 3: Benchmarking Results, Match-Tag Failure Summary & Interactive Trending")
-
         final_df = st.session_state["final_df"]
         failure_summary_df = build_failure_summary_df(final_df)
         metrics = st.session_state["metrics"]
         unmatched_count = metrics["test_rows"] - metrics["matched_rows"]
 
-        # 1. Top KPI Summary Metrics
         m1, m2, m3, m4, m5 = st.columns(5)
         m1.metric("Test Records Evaluated", metrics["test_rows"])
         m2.metric("Benchmarks Found", metrics["matched_rows"])
@@ -2063,14 +2382,12 @@ def render_lbt_workspace() -> None:
         match_rate = round((metrics["matched_rows"] / metrics["test_rows"]) * 100, 1) if metrics["test_rows"] > 0 else 0
         m5.metric("Match Success Rate", f"{match_rate}%")
 
-        # 2. Match-Tag Root-Cause Summary (Without sample timestamps column)
         if not failure_summary_df.empty:
             with st.container(border=True):
                 st.markdown(f"#### 🚨 Match-Tag Failure Summary ({unmatched_count} Unmatched Timestamps)")
                 st.caption("Exact Match Tag(s) responsible for `BENCHMARK NOT FOUND` and the number of timestamps affected by each:")
                 st.dataframe(safe_display_df(failure_summary_df), hide_index=True, **DF_KW)
 
-        # 3. Download & Full-Screen PlantWatch Action Bar
         dl_col, pw_jump_col = st.columns([3.2, 1.3], vertical_alignment="center")
         dl_col.download_button(
             label="⬇️ Download Output Excel Report (.xlsx — lbt_input | Results | Failure_Summary | LinePlot)",
@@ -2089,14 +2406,12 @@ def render_lbt_workspace() -> None:
             st.session_state.pop("pw_selected_tags", None)
             st.rerun()
 
-        # 4. Inferred Column Builder
         final_df = render_inferred_column_builder(
             final_df,
             state_key="final_df",
             key_prefix="lbt_res",
         )
 
-        # 5. Clean Display Table & Tabs
         display_df = final_df.drop(columns=[c for c in ["_blocking_tags_str", "_failure_category"] if c in final_df.columns])
 
         tab_table, tab_unmatched, tab_trend, tab_plot, tab_cfg = st.tabs([
