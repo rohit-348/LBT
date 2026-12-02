@@ -1,5 +1,5 @@
 """
-PlantWatch + Cryo LBT Benchmarking Studio (Compact Top-Right Controls, Collapsible Iterations & Result Modal)
+PlantWatch + Cryo LBT Benchmarking Studio (Tile Dashboard + Modal Popups + On-Demand Results View)
 Built by Rohit Tiwaskar
 
 Install:  python -m pip install "streamlit>=1.40" plotly pandas numpy matplotlib openpyxl
@@ -1965,7 +1965,7 @@ def render_plantwatch_workspace() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# MODAL POPUPS FOR LBT CONFIGURATION & RESULT READY DIALOG
+# MODAL POPUPS & DIALOG CALLBACKS
 # --------------------------------------------------------------------------- #
 def _clear_lbt_results() -> None:
     """Clears generated results and hides the top-right Results button on reset or new upload."""
@@ -1978,6 +1978,21 @@ def _clear_lbt_results() -> None:
     st.session_state["lbt_results_revealed"] = False
 
 
+def _cb_reveal_results() -> None:
+    """Callback for 'Open Result' inside modal: sets flag so results render below and closes modal."""
+    st.session_state["lbt_results_revealed"] = True
+
+
+def _cb_hide_results() -> None:
+    """Callback to collapse results dashboard back into the top-right Results pill."""
+    st.session_state["lbt_results_revealed"] = False
+
+
+def _cb_close_upload_ok() -> None:
+    """Callback for 'OK' inside Upload modal: closes dialog cleanly."""
+    st.session_state["upload_modal_closed"] = True
+
+
 @st.dialog("📥 Upload Input Excel Workbook", width="large")
 def modal_upload_excel() -> None:
     st.caption("Select your Excel workbook containing `test_data`, `clean_data`, and `lbt_input` sheets.")
@@ -1988,34 +2003,41 @@ def modal_upload_excel() -> None:
 
     up_file = st.file_uploader("Choose Excel File (.xlsx / .xls)", type=["xlsx", "xls"], key="modal_lbt_uploader")
     if up_file is not None:
-        try:
-            T_raw, C_raw, L_raw = load_sheets(up_file, sheet_t, sheet_c, sheet_l)
-            available_tags = [c for c in C_raw.columns if c != "Timestamp"]
-            parsed_cfg = parse_lbt_to_state(L_raw, available_tags)
+        file_sig = (up_file.name, up_file.size, sheet_t, sheet_c, sheet_l)
+        if st.session_state.get("last_loaded_file_sig") != file_sig:
+            try:
+                T_raw, C_raw, L_raw = load_sheets(up_file, sheet_t, sheet_c, sheet_l)
+                available_tags = [c for c in C_raw.columns if c != "Timestamp"]
+                parsed_cfg = parse_lbt_to_state(L_raw, available_tags)
 
-            st.session_state["uploaded_filename"] = up_file.name
-            st.session_state["sheet_t"] = sheet_t
-            st.session_state["sheet_c"] = sheet_c
-            st.session_state["sheet_l"] = sheet_l
-            st.session_state["T_raw"] = T_raw
-            st.session_state["C_raw"] = C_raw
-            st.session_state["L_raw"] = L_raw
-            st.session_state["available_tags"] = available_tags
-            st.session_state["cfg"] = parsed_cfg
-            st.session_state["active_iter_expanded"] = None
+                st.session_state["last_loaded_file_sig"] = file_sig
+                st.session_state["uploaded_filename"] = up_file.name
+                st.session_state["sheet_t"] = sheet_t
+                st.session_state["sheet_c"] = sheet_c
+                st.session_state["sheet_l"] = sheet_l
+                st.session_state["T_raw"] = T_raw
+                st.session_state["C_raw"] = C_raw
+                st.session_state["L_raw"] = L_raw
+                st.session_state["available_tags"] = available_tags
+                st.session_state["cfg"] = parsed_cfg
+                st.session_state["active_iter_expanded"] = None
 
-            st.session_state["lbt_feed_tag"] = "feed_MMSCFD" if "feed_MMSCFD" in available_tags else available_tags[0]
-            st.session_state.setdefault("lbt_feed_min", 180.0)
-            st.session_state.setdefault("lbt_feed_max", 250.0)
-            st.session_state.setdefault("lbt_max_benchmarks", 10)
-            st.session_state.setdefault("lbt_date_scope", DATE_SCOPE_OPTIONS[0])
-            _clear_lbt_results()
-            st.success(f"Loaded **{up_file.name}** ({len(T_raw):,} test rows, {len(C_raw):,} clean rows).")
-        except Exception as exc:  # noqa: BLE001
-            st.error(f"❌ Could not read sheets: {exc}")
+                st.session_state["lbt_feed_tag"] = "feed_MMSCFD" if "feed_MMSCFD" in available_tags else available_tags[0]
+                st.session_state.setdefault("lbt_feed_min", 180.0)
+                st.session_state.setdefault("lbt_feed_max", 250.0)
+                st.session_state.setdefault("lbt_max_benchmarks", 10)
+                st.session_state.setdefault("lbt_date_scope", DATE_SCOPE_OPTIONS[0])
+                _clear_lbt_results()
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"❌ Could not read sheets: {exc}")
 
-    if st.button("OK", type="primary", **BTN_KW):
-        st.rerun()
+    if "T_raw" in st.session_state and st.session_state.get("uploaded_filename"):
+        st.success(
+            f"Loaded **{st.session_state['uploaded_filename']}** "
+            f"({len(st.session_state['T_raw']):,} test rows, {len(st.session_state['C_raw']):,} clean rows)."
+        )
+
+    st.button("OK", type="primary", key="upload_modal_ok_btn", on_click=_cb_close_upload_ok, **BTN_KW)
 
 
 @st.dialog("1️⃣ Feed Stability & Matching Rules", width="large")
@@ -2110,9 +2132,13 @@ def modal_result_ready() -> None:
     )
 
     c_open, c_dl, c_close = st.columns([1.2, 1.4, 0.9], vertical_alignment="center")
-    if c_open.button("📊 Open Result", type="primary", key="dlg_open_res_btn", **BTN_KW):
-        st.session_state["lbt_results_revealed"] = True
-        st.rerun()
+    c_open.button(
+        "📊 Open Result",
+        type="primary",
+        key="dlg_open_res_btn",
+        on_click=_cb_reveal_results,
+        **BTN_KW,
+    )
 
     if "excel_bytes" in st.session_state:
         c_dl.download_button(
@@ -2124,8 +2150,12 @@ def modal_result_ready() -> None:
             **BTN_KW,
         )
 
-    if c_close.button("✕ Close", key="dlg_close_res_btn", **BTN_KW):
-        st.rerun()
+    c_close.button(
+        "✕ Close",
+        key="dlg_close_res_btn",
+        on_click=_cb_close_upload_ok,
+        **BTN_KW,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -2283,7 +2313,6 @@ def render_lbt_workspace(run_clicked: bool = False) -> None:
         if not cfg["tags"]:
             st.warning("⚠️ Please select at least one Active Match Tag in Tile 2.")
         else:
-            # Compact Iteration Selector Pills (Collapsed until user clicks an Iteration)
             active_it = st.session_state.get("active_iter_expanded")
             if active_it not in sorted_iters:
                 active_it = None
@@ -2302,9 +2331,8 @@ def render_lbt_workspace(run_clicked: bool = False) -> None:
                     st.session_state["active_iter_expanded"] = None if is_open else it
                     st.rerun()
 
-            # Render tolerance inputs ONLY when user clicks on an Iteration
             if active_it is not None:
-                st.markdown(f"<div style='margin-top: 0.45rem; border-top: 1px solid #ECEDEF; padding-top: 0.45rem;'></div>", unsafe_allow_html=True)
+                st.markdown("<div style='margin-top: 0.45rem; border-top: 1px solid #ECEDEF; padding-top: 0.45rem;'></div>", unsafe_allow_html=True)
                 h_tag, h_dec, h_min, h_max = st.columns([3, 1, 1.5, 1.5])
                 h_tag.markdown("**Process Tag**")
                 h_dec.markdown("**Decimals**")
@@ -2422,7 +2450,8 @@ def render_lbt_workspace(run_clicked: bool = False) -> None:
                 st.session_state["used_L_df"] = L_active
                 st.session_state["excel_bytes"] = excel_bytes
                 st.session_state["fig"] = fig
-                st.session_state["lbt_results_revealed"] = True
+                # Keep results hidden below input until user explicitly clicks 'Open Result'
+                st.session_state["lbt_results_revealed"] = False
                 st.session_state["lbt_last_elapsed"] = round(total_elapsed, 2)
                 st.session_state["metrics"] = {
                     "test_rows": len(T),
@@ -2430,7 +2459,6 @@ def render_lbt_workspace(run_clicked: bool = False) -> None:
                     "total_clean": total_clean_rows,
                     "matched_rows": matched_rows,
                 }
-                # Trigger Result Ready Modal Popup
                 st.session_state["trigger_result_modal"] = True
                 st.rerun()
 
@@ -2442,13 +2470,17 @@ def render_lbt_workspace(run_clicked: bool = False) -> None:
     if st.session_state.pop("trigger_result_modal", False):
         modal_result_ready()
 
-    # ---- Results Dashboard (Rendered when Results exist and user opens them) ---- #
+    # ---- Results Dashboard (Rendered ONLY after user clicks 'Open Result') ---- #
     if (
         "final_df" in st.session_state
         and st.session_state["final_df"] is not None
         and st.session_state.get("lbt_results_revealed", False)
     ):
         st.divider()
+        res_head_l, res_head_r = st.columns([4.5, 1.0], vertical_alignment="center")
+        res_head_l.subheader("📊 Benchmarking Results & Root-Cause Summary")
+        res_head_r.button("✕ Hide Results", key="hide_results_btn", on_click=_cb_hide_results, **BTN_KW)
+
         final_df = st.session_state["final_df"]
         failure_summary_df = build_failure_summary_df(final_df)
         metrics = st.session_state["metrics"]
@@ -2586,7 +2618,6 @@ def main() -> None:
 
     has_data = "cfg" in st.session_state
     has_results = "final_df" in st.session_state and st.session_state["final_df"] is not None
-    is_lbt = st.session_state["active_workspace"] == "⚡ LBT Benchmarking Studio"
 
     h_brand, h_nav, h_actions = st.columns([1.6, 3.3, 1.4], vertical_alignment="center")
     h_brand.markdown(
