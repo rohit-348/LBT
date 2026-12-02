@@ -21,6 +21,13 @@ st.set_page_config(
 # CORE LBT PROCESSING FUNCTIONS
 # ==============================
 
+DATE_SCOPE_OPTIONS = [
+    "Strictly previous dates (< current date)",
+    "Different dates only (!= current date)",
+    "Any date (all clean data)",
+]
+
+
 def load_sheets(uploaded_file, sheet_t, sheet_c, sheet_l):
     T = pd.read_excel(uploaded_file, sheet_name=sheet_t)
     C = pd.read_excel(uploaded_file, sheet_name=sheet_c)
@@ -194,7 +201,7 @@ def build_no_match_result(row_t, T, C, match_tags, decimal_dict):
     return result
 
 
-def match_records(T, C, L, max_benchmarks, decimal_dict):
+def match_records(T, C, L, max_benchmarks, decimal_dict, date_scope):
     results = []
     match_tags = L["Match_tags"].dropna().unique().tolist()
     iter_series = pd.to_numeric(L["Iteration No"], errors="coerce").dropna()
@@ -202,11 +209,26 @@ def match_records(T, C, L, max_benchmarks, decimal_dict):
         raise ValueError("No valid iterations configured.")
     max_iterations = int(iter_series.max())
 
+    C_dates = C["Timestamp"].dt.date
+
     for _, row_t in T.iterrows():
         match_found = False
+        test_ts = row_t.get("Timestamp", pd.NaT)
+
+        if pd.notnull(test_ts):
+            test_date = test_ts.date()
+            if date_scope == "Strictly previous dates (< current date)":
+                scoped_C = C[C_dates < test_date]
+            elif date_scope == "Different dates only (!= current date)":
+                scoped_C = C[C_dates != test_date]
+            else:  # "Any date (all clean data)"
+                scoped_C = C
+        else:
+            scoped_C = C
+
         for iteration in range(1, max_iterations + 1):
             current_tol = L[pd.to_numeric(L["Iteration No"], errors="coerce") == iteration]
-            filtered_C = C.copy()
+            filtered_C = scoped_C.copy()
             for _, tol_row in current_tol.iterrows():
                 col = tol_row["Match_tags"]
                 min_tol = tol_row["Tolerance_minimum"]
@@ -430,6 +452,18 @@ if "cfg" in st.session_state:
         with c4:
             max_benchmarks = st.number_input("Max Benchmarks / Match", min_value=1, max_value=100, value=10, step=1)
 
+        date_scope = st.radio(
+            "Benchmark Date Scope",
+            options=DATE_SCOPE_OPTIONS,
+            index=0,
+            horizontal=True,
+            help=(
+                "Choose which dates in clean_data can be searched for each test record: "
+                "only past dates (< test date), any date other than the test date (!= test date), "
+                "or all dates in clean_data."
+            ),
+        )
+
     # --- Section B: KPI Optimization & Active Match Tags ---
     with st.container(border=True):
         st.subheader("2️⃣ Optimization Objective & Active Match Tags")
@@ -538,7 +572,7 @@ if "cfg" in st.session_state:
         if not cfg["tags"]:
             st.error("❌ Please select at least one match tag before running.")
         else:
-            with st.spinner("Filtering stable periods and matching tolerance iterations..."):
+            with st.spinner(f"Filtering stable periods and matching tolerance iterations ({date_scope})..."):
                 try:
                     T = st.session_state["T_raw"].copy()
                     C = st.session_state["C_raw"].copy()
@@ -554,7 +588,7 @@ if "cfg" in st.session_state:
                     stable_clean_rows = len(C)
 
                     # 2. Match & Optimize
-                    results = match_records(T, C, L_active, int(max_benchmarks), decimal_dict)
+                    results = match_records(T, C, L_active, int(max_benchmarks), decimal_dict, date_scope)
                     final_df = process_results(results, T, C, L_active)
 
                     # 3. Generate Plot & Output Excel (Sheet 1: lbt_input, Sheet 2: Results, Sheet 3: LinePlot)
@@ -571,7 +605,7 @@ if "cfg" in st.session_state:
                         "matched_rows": int((final_df["iteration_matched"] != "BENCHMARK NOT FOUND").sum())
                         if "iteration_matched" in final_df.columns else 0,
                     }
-                    st.success("✅ Benchmarking analysis completed!")
+                    st.success(f"✅ Benchmarking analysis completed using scope: {date_scope}")
 
                 except Exception as e:
                     st.error(f"❌ Error during execution: {e}")
