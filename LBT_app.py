@@ -1,5 +1,5 @@
 """
-PlantWatch + Cryo LBT Benchmarking Studio (Tile Dashboard + Modal Popups + Live Progress HUD)
+PlantWatch + Cryo LBT Benchmarking Studio (Compact Top-Right Controls, Collapsible Iterations & Result Modal)
 Built by Rohit Tiwaskar
 
 Install:  python -m pip install "streamlit>=1.40" plotly pandas numpy matplotlib openpyxl
@@ -152,6 +152,17 @@ div[data-baseweb="modal"] > div:first-child {
 .gw-author b {
   color: #5367FF;
   font-weight: 600;
+}
+
+/* Top-Right Blue Oval/Pill Run & Results Buttons */
+.top-pill-actions button {
+  border-radius: 999px !important;
+  padding: 0.32rem 1.15rem !important;
+  font-weight: 700 !important;
+  font-size: 0.84rem !important;
+  letter-spacing: 0.01em !important;
+  min-height: 2.3rem !important;
+  box-shadow: 0 4px 12px rgba(83, 103, 255, 0.22) !important;
 }
 
 /* Compact Tile Cards */
@@ -926,7 +937,6 @@ def build_no_match_result(row_t, T, C, match_tags, decimal_dict, tag_failed_text
 
 
 def match_records_with_hud(T, C, L, max_benchmarks, decimal_dict, date_scope, hud_slot, t_start):
-    """Runs LBT matching with real-time game-style progress HUD updates."""
     results = []
     match_tags = L["Match_tags"].dropna().unique().tolist()
     iter_series = pd.to_numeric(L["Iteration No"], errors="coerce").dropna()
@@ -1955,8 +1965,19 @@ def render_plantwatch_workspace() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# MODAL POPUPS FOR LBT CONFIGURATION TILES (BLURS BACKGROUND)
+# MODAL POPUPS FOR LBT CONFIGURATION & RESULT READY DIALOG
 # --------------------------------------------------------------------------- #
+def _clear_lbt_results() -> None:
+    """Clears generated results and hides the top-right Results button on reset or new upload."""
+    st.session_state.pop("final_df", None)
+    st.session_state.pop("failure_summary_df", None)
+    st.session_state.pop("used_L_df", None)
+    st.session_state.pop("excel_bytes", None)
+    st.session_state.pop("fig", None)
+    st.session_state.pop("metrics", None)
+    st.session_state["lbt_results_revealed"] = False
+
+
 @st.dialog("📥 Upload Input Excel Workbook", width="large")
 def modal_upload_excel() -> None:
     st.caption("Select your Excel workbook containing `test_data`, `clean_data`, and `lbt_input` sheets.")
@@ -1981,14 +2002,14 @@ def modal_upload_excel() -> None:
             st.session_state["L_raw"] = L_raw
             st.session_state["available_tags"] = available_tags
             st.session_state["cfg"] = parsed_cfg
+            st.session_state["active_iter_expanded"] = None
 
-            # Initialize default stability & matching settings
             st.session_state["lbt_feed_tag"] = "feed_MMSCFD" if "feed_MMSCFD" in available_tags else available_tags[0]
             st.session_state.setdefault("lbt_feed_min", 180.0)
             st.session_state.setdefault("lbt_feed_max", 250.0)
             st.session_state.setdefault("lbt_max_benchmarks", 10)
             st.session_state.setdefault("lbt_date_scope", DATE_SCOPE_OPTIONS[0])
-            st.session_state.pop("final_df", None)
+            _clear_lbt_results()
             st.success(f"Loaded **{up_file.name}** ({len(T_raw):,} test rows, {len(C_raw):,} clean rows).")
         except Exception as exc:  # noqa: BLE001
             st.error(f"❌ Could not read sheets: {exc}")
@@ -2075,10 +2096,42 @@ def modal_optimization_objective() -> None:
         st.rerun()
 
 
+@st.dialog("🎉 Benchmarking Result Generated", width="large")
+def modal_result_ready() -> None:
+    metrics = st.session_state.get("metrics", {})
+    test_rows = metrics.get("test_rows", 0)
+    matched_rows = metrics.get("matched_rows", 0)
+    unmatched_rows = test_rows - matched_rows
+    match_rate = round((matched_rows / test_rows) * 100, 1) if test_rows > 0 else 0.0
+
+    st.success(
+        f"Benchmarking analysis completed! **{matched_rows} / {test_rows}** timestamps matched "
+        f"(**{match_rate}%** success rate, **{unmatched_rows}** unmatched)."
+    )
+
+    c_open, c_dl, c_close = st.columns([1.2, 1.4, 0.9], vertical_alignment="center")
+    if c_open.button("📊 Open Result", type="primary", key="dlg_open_res_btn", **BTN_KW):
+        st.session_state["lbt_results_revealed"] = True
+        st.rerun()
+
+    if "excel_bytes" in st.session_state:
+        c_dl.download_button(
+            label="⬇️ Download Result",
+            data=st.session_state["excel_bytes"],
+            file_name="Cryo_LBT_Result.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="dlg_dl_res_btn",
+            **BTN_KW,
+        )
+
+    if c_close.button("✕ Close", key="dlg_close_res_btn", **BTN_KW):
+        st.rerun()
+
+
 # --------------------------------------------------------------------------- #
 # WORKSPACE 2: CRYO LBT BENCHMARKING STUDIO (TILE DASHBOARD)
 # --------------------------------------------------------------------------- #
-def render_lbt_workspace() -> None:
+def render_lbt_workspace(run_clicked: bool = False) -> None:
     has_data = "cfg" in st.session_state
 
     # ---- Top Row: 3 Compact Tiles (Upload | Feed Stability | Optimization Objective) ---- #
@@ -2185,7 +2238,7 @@ def render_lbt_workspace() -> None:
     if not has_data:
         return
 
-    # ---- Full-Width Tile: Iteration Tolerance Windows ---- #
+    # ---- Full-Width Tile: Iteration Tolerance Windows (Collapsed by Default) ---- #
     cfg = st.session_state["cfg"]
     available_tags = st.session_state["available_tags"]
 
@@ -2193,7 +2246,7 @@ def render_lbt_workspace() -> None:
         it_head_l, it_r1, it_r2, it_r3 = st.columns([3.2, 1.0, 1.1, 1.1], vertical_alignment="center")
         it_head_l.markdown(
             "**3️⃣ Iteration Tolerance Windows** &nbsp; "
-            "<span style='font-size:0.78rem;color:#7C7E8C;'>Adjust allowable negative (- Min) and positive (+ Max) deviations per iteration</span>",
+            "<span style='font-size:0.78rem;color:#7C7E8C;'>Click an iteration button below to open or collapse its tolerance values</span>",
             unsafe_allow_html=True,
         )
         if it_r1.button("➕ Add Iter", **BTN_KW):
@@ -2209,61 +2262,84 @@ def render_lbt_workspace() -> None:
                     }
                 else:
                     cfg["iterations"][new_it][t] = {"min": 0.0, "max": 0.0}
+            st.session_state["active_iter_expanded"] = new_it
             st.rerun()
 
         if len(cfg["iterations"]) > 1:
             if it_r2.button("🗑️ Remove Last", **BTN_KW):
                 last_it = max(cfg["iterations"].keys())
                 del cfg["iterations"][last_it]
+                if st.session_state.get("active_iter_expanded") == last_it:
+                    st.session_state["active_iter_expanded"] = None
                 st.rerun()
 
         if it_r3.button("↺ Reset Defaults", **BTN_KW):
             st.session_state["cfg"] = parse_lbt_to_state(st.session_state["L_raw"], available_tags)
+            st.session_state["active_iter_expanded"] = None
+            _clear_lbt_results()
             st.rerun()
 
         sorted_iters = sorted(cfg["iterations"].keys())
         if not cfg["tags"]:
             st.warning("⚠️ Please select at least one Active Match Tag in Tile 2.")
         else:
-            iter_tabs = st.tabs([f"Iteration {it}" for it in sorted_iters])
+            # Compact Iteration Selector Pills (Collapsed until user clicks an Iteration)
+            active_it = st.session_state.get("active_iter_expanded")
+            if active_it not in sorted_iters:
+                active_it = None
+                st.session_state["active_iter_expanded"] = None
+
+            pill_cols = st.columns(min(len(sorted_iters), 8))
             for idx, it in enumerate(sorted_iters):
-                with iter_tabs[idx]:
-                    h_tag, h_dec, h_min, h_max = st.columns([3, 1, 1.5, 1.5])
-                    h_tag.markdown("**Process Tag**")
-                    h_dec.markdown("**Decimals**")
-                    h_min.markdown("**Min Tolerance (-)**")
-                    h_max.markdown("**Max Tolerance (+)**")
+                is_open = active_it == it
+                btn_label = f"▾ Iteration {it}" if is_open else f"▸ Iteration {it}"
+                if pill_cols[idx % 8].button(
+                    btn_label,
+                    key=f"iter_pill_{it}",
+                    type="primary" if is_open else "secondary",
+                    **BTN_KW,
+                ):
+                    st.session_state["active_iter_expanded"] = None if is_open else it
+                    st.rerun()
 
-                    for t in cfg["tags"]:
-                        r_tag, r_dec, r_min, r_max = st.columns([3, 1, 1.5, 1.5])
-                        with r_tag:
-                            st.markdown(f"<div style='padding-top: 6px; font-weight: 500; font-size: 0.86rem;'>{t}</div>", unsafe_allow_html=True)
-                        with r_dec:
-                            cfg["decimals"][t] = st.number_input(
-                                f"dec_{it}_{t}",
-                                min_value=0,
-                                max_value=8,
-                                value=int(cfg["decimals"].get(t, 2)),
-                                step=1,
-                                label_visibility="collapsed",
-                            )
-                        with r_min:
-                            cfg["iterations"][it][t]["min"] = st.number_input(
-                                f"min_{it}_{t}",
-                                value=float(cfg["iterations"][it][t]["min"]),
-                                format="%.4f",
-                                label_visibility="collapsed",
-                            )
-                        with r_max:
-                            cfg["iterations"][it][t]["max"] = st.number_input(
-                                f"max_{it}_{t}",
-                                value=float(cfg["iterations"][it][t]["max"]),
-                                format="%.4f",
-                                label_visibility="collapsed",
-                            )
+            # Render tolerance inputs ONLY when user clicks on an Iteration
+            if active_it is not None:
+                st.markdown(f"<div style='margin-top: 0.45rem; border-top: 1px solid #ECEDEF; padding-top: 0.45rem;'></div>", unsafe_allow_html=True)
+                h_tag, h_dec, h_min, h_max = st.columns([3, 1, 1.5, 1.5])
+                h_tag.markdown("**Process Tag**")
+                h_dec.markdown("**Decimals**")
+                h_min.markdown("**Min Tolerance (-)**")
+                h_max.markdown("**Max Tolerance (+)**")
 
-    # ---- Run Button & Game-Style Live Execution Progress HUD ---- #
-    run_clicked = st.button("▶ Run Benchmarking Analysis", type="primary", **BTN_KW)
+                for t in cfg["tags"]:
+                    r_tag, r_dec, r_min, r_max = st.columns([3, 1, 1.5, 1.5])
+                    with r_tag:
+                        st.markdown(f"<div style='padding-top: 6px; font-weight: 500; font-size: 0.86rem;'>{t}</div>", unsafe_allow_html=True)
+                    with r_dec:
+                        cfg["decimals"][t] = st.number_input(
+                            f"dec_{active_it}_{t}",
+                            min_value=0,
+                            max_value=8,
+                            value=int(cfg["decimals"].get(t, 2)),
+                            step=1,
+                            label_visibility="collapsed",
+                        )
+                    with r_min:
+                        cfg["iterations"][active_it][t]["min"] = st.number_input(
+                            f"min_{active_it}_{t}",
+                            value=float(cfg["iterations"][active_it][t]["min"]),
+                            format="%.4f",
+                            label_visibility="collapsed",
+                        )
+                    with r_max:
+                        cfg["iterations"][active_it][t]["max"] = st.number_input(
+                            f"max_{active_it}_{t}",
+                            value=float(cfg["iterations"][active_it][t]["max"]),
+                            format="%.4f",
+                            label_visibility="collapsed",
+                        )
+
+    # ---- Game-Style Live Execution Progress HUD (Triggered by Top-Right Run Button) ---- #
     hud_placeholder = st.empty()
 
     if run_clicked:
@@ -2339,35 +2415,39 @@ def render_lbt_workspace() -> None:
                     if "iteration_matched" in final_df.columns else 0
                 )
 
-                hud_placeholder.markdown(
-                    render_hud_html(
-                        stage_text=f"Completed in {total_elapsed:.2f}s — Benchmarking Analysis Ready",
-                        pct=100,
-                        eta_text="Done",
-                        left_comment=f"Scope: <b>{esc(date_scope)}</b>",
-                        right_comment=f"Matched: <b>{matched_rows}</b> / <b>{len(T)}</b> test records",
-                    ),
-                    unsafe_allow_html=True,
-                )
+                hud_placeholder.empty()
 
                 st.session_state["final_df"] = final_df
                 st.session_state["failure_summary_df"] = failure_summary_df
                 st.session_state["used_L_df"] = L_active
                 st.session_state["excel_bytes"] = excel_bytes
                 st.session_state["fig"] = fig
+                st.session_state["lbt_results_revealed"] = True
+                st.session_state["lbt_last_elapsed"] = round(total_elapsed, 2)
                 st.session_state["metrics"] = {
                     "test_rows": len(T),
                     "stable_rows": stable_clean_rows,
                     "total_clean": total_clean_rows,
                     "matched_rows": matched_rows,
                 }
+                # Trigger Result Ready Modal Popup
+                st.session_state["trigger_result_modal"] = True
+                st.rerun()
 
             except Exception as e:
                 hud_placeholder.empty()
                 st.exception(e)
 
-    # ---- Step 4: Results Dashboard ---- #
-    if "final_df" in st.session_state and st.session_state["final_df"] is not None:
+    # Open the Result Ready Modal Popup immediately after run finishes
+    if st.session_state.pop("trigger_result_modal", False):
+        modal_result_ready()
+
+    # ---- Results Dashboard (Rendered when Results exist and user opens them) ---- #
+    if (
+        "final_df" in st.session_state
+        and st.session_state["final_df"] is not None
+        and st.session_state.get("lbt_results_revealed", False)
+    ):
         st.divider()
         final_df = st.session_state["final_df"]
         failure_summary_df = build_failure_summary_df(final_df)
@@ -2496,7 +2576,7 @@ def render_lbt_workspace() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# MAIN ENTRYPOINT & UNIFIED NAVIGATION HEADER
+# MAIN ENTRYPOINT & UNIFIED NAVIGATION HEADER (WITH TOP-RIGHT RUN & RESULTS PILLS)
 # --------------------------------------------------------------------------- #
 def main() -> None:
     st.markdown(CSS, unsafe_allow_html=True)
@@ -2504,7 +2584,11 @@ def main() -> None:
     if "active_workspace" not in st.session_state:
         st.session_state["active_workspace"] = "⚡ LBT Benchmarking Studio"
 
-    h_brand, h_nav = st.columns([1.6, 4.4], vertical_alignment="center")
+    has_data = "cfg" in st.session_state
+    has_results = "final_df" in st.session_state and st.session_state["final_df"] is not None
+    is_lbt = st.session_state["active_workspace"] == "⚡ LBT Benchmarking Studio"
+
+    h_brand, h_nav, h_actions = st.columns([1.6, 3.3, 1.4], vertical_alignment="center")
     h_brand.markdown(
         f'<div class="gw-brand-wrap">'
         f'<div class="gw-brand"><span class="dot"></span>PlantWatch & LBT Studio</div>'
@@ -2521,8 +2605,33 @@ def main() -> None:
         label_visibility="collapsed",
     )
 
+    run_clicked = False
     if workspace == "⚡ LBT Benchmarking Studio":
-        render_lbt_workspace()
+        with h_actions:
+            st.markdown('<div class="top-pill-actions">', unsafe_allow_html=True)
+            if has_results:
+                act_c1, act_c2 = st.columns(2, gap="small")
+                run_clicked = act_c1.button(
+                    "▶ Run",
+                    key="top_run_btn",
+                    type="primary",
+                    disabled=not has_data,
+                    **BTN_KW,
+                )
+                if act_c2.button("📊 Results", key="top_results_btn", **BTN_KW):
+                    modal_result_ready()
+            else:
+                _, act_right = st.columns([0.8, 1.2])
+                run_clicked = act_right.button(
+                    "▶ Run",
+                    key="top_run_btn",
+                    type="primary",
+                    disabled=not has_data,
+                    **BTN_KW,
+                )
+            st.markdown("</div>", unsafe_allow_html=True)
+
+        render_lbt_workspace(run_clicked=run_clicked)
     else:
         render_plantwatch_workspace()
 
